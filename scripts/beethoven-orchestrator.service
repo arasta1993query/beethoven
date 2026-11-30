@@ -5,7 +5,9 @@ After=network.target docker.service
 [Service]
 Type=simple
 WorkingDirectory=/home/alireza/MyProject/Beethoven/orchestrator
-Environment=PATH=/home/alireza/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=/home/alireza/development/flutter/bin:/home/alireza/.pub-cache/bin:/home/alireza/.local/bin:/home/alireza/.dotnet/tools:/opt/android-studio/jbr/bin:/home/alireza/Android/Sdk/platform-tools:/home/alireza/Android/Sdk/cmdline-tools/latest/bin:/home/alireza/.bun/bin:/usr/local/bin:/usr/bin:/bin
+Environment=ANDROID_HOME=/home/alireza/Android/Sdk
+Environment=JAVA_HOME=/opt/android-studio/jbr
 EnvironmentFile=/home/alireza/MyProject/Beethoven/.env
 ExecStart=/usr/local/bin/node /home/alireza/MyProject/Beethoven/orchestrator/dist/index.js
 Restart=always
