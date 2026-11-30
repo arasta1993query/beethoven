@@ -346,6 +346,35 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
     });
   });
 
+  router.get('/projects/:id/executions', async (req, res) => {
+    const project = await engine.getProject(req.params.id);
+    if (!project) {
+      res.status(404).json({ error: 'Project not found' });
+      return;
+    }
+    const [executions, reviews] = await Promise.all([
+      query(
+        `SELECT e.*, t.task_key, t.title AS task_title
+         FROM agent_executions e
+         LEFT JOIN tasks t ON t.id = e.task_id
+         WHERE e.project_id = $1
+         ORDER BY e.started_at DESC
+         LIMIT 100`,
+        [project.id],
+      ),
+      query(
+        `SELECT r.*, t.task_key, t.title AS task_title
+         FROM task_reviews r
+         JOIN tasks t ON t.id = r.task_id
+         WHERE t.project_id = $1
+         ORDER BY r.created_at DESC
+         LIMIT 100`,
+        [project.id],
+      ),
+    ]);
+    res.json({ executions: executions.rows, reviews: reviews.rows });
+  });
+
   router.patch('/projects/:id', async (req, res) => {
     const parsed = UpdateProjectSchema.safeParse(req.body);
     if (!parsed.success) {

@@ -39,7 +39,12 @@ export function App() {
   const [projectDetail, setProjectDetail] = useState<any>(null);
   const [notifications, setNotifications] = useState<any[]>([]);
   const [approvals, setApprovals] = useState<any[]>([]);
-  const [tab, setTab] = useState<'roadmap' | 'execution' | 'refinement' | 'settings' | 'approvals' | 'notifications' | 'new'>('roadmap');
+  const [tab, setTab] = useState<'roadmap' | 'execution' | 'logs' | 'refinement' | 'settings' | 'approvals' | 'notifications' | 'new'>('roadmap');
+  const [dbLogs, setDbLogs] = useState<{ executions: any[]; reviews: any[] }>({
+    executions: [],
+    reviews: [],
+  });
+  const [logFilter, setLogFilter] = useState<'all' | 'claude' | 'codex' | 'reviews'>('all');
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [liveLogs, setLiveLogs] = useState<string[]>([]);
   const [activityItems, setActivityItems] = useState<ActivityItem[]>(() => {
@@ -146,6 +151,35 @@ export function App() {
     try {
       const detail = await apiFetch<any>(`/projects/${id}`);
       setProjectDetail(detail);
+      // Load persisted SQLite agent conversation & execution logs
+      try {
+        const execData = await apiFetch<{ executions: any[]; reviews: any[] }>(
+          `/projects/${id}/executions`,
+        );
+        setDbLogs(execData);
+      } catch {
+        // Fallback if backend hasn't restarted yet: aggregate from existing /tasks/:id endpoint
+        const tasks = (detail.tasks || []) as any[];
+        const taskDetails = await Promise.all(
+          tasks.slice(0, 20).map((t) =>
+            apiFetch<any>(`/tasks/${t.id}`).catch(() => ({ executions: [], reviews: [] })),
+          ),
+        );
+        const executions: any[] = [];
+        const reviews: any[] = [];
+        taskDetails.forEach((td, idx) => {
+          const t = tasks[idx];
+          for (const ex of td.executions || []) {
+            executions.push({ ...ex, task_key: t.task_key, task_title: t.title });
+          }
+          for (const rv of td.reviews || []) {
+            reviews.push({ ...rv, task_key: t.task_key, task_title: t.title });
+          }
+        });
+        executions.sort((a, b) => String(b.started_at).localeCompare(String(a.started_at)));
+        reviews.sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+        setDbLogs({ executions, reviews });
+      }
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
     }
@@ -382,6 +416,13 @@ export function App() {
               onClick={() => setTab('execution')}
             >
               Active Execution
+            </button>
+            <button
+              className={tab === 'logs' ? 'active' : ''}
+              onClick={() => setTab('logs')}
+              disabled={!projectDetail}
+            >
+              Agent Logs ({dbLogs.executions.length})
             </button>
             <button
               className={tab === 'refinement' ? 'active' : ''}
@@ -975,6 +1016,146 @@ export function App() {
                 <pre>{liveLogs.join('\n') || 'Listening for live events...'}</pre>
               </div>
             </>
+          )}
+
+          {tab === 'logs' && projectDetail && (
+            <div className="card">
+              <div className="row" style={{ justifyContent: 'space-between', marginBottom: 12 }}>
+                <div>
+                  <h3 style={{ margin: 0 }}>
+                    Persisted Agent Prompts & Conversations — {projectDetail.project.name}
+                  </h3>
+                  <div className="muted">
+                    Stored permanently in SQLite (survives browser refresh &amp; system restarts).
+                  </div>
+                </div>
+                <div className="row" style={{ gap: 6 }}>
+                  <button
+                    className={logFilter === 'all' ? 'primary' : ''}
+                    onClick={() => setLogFilter('all')}
+                  >
+                    All ({dbLogs.executions.length})
+                  </button>
+                  <button
+                    className={logFilter === 'claude' ? 'primary' : ''}
+                    onClick={() => setLogFilter('claude')}
+                  >
+                    Claude
+                  </button>
+                  <button
+                    className={logFilter === 'codex' ? 'primary' : ''}
+                    onClick={() => setLogFilter('codex')}
+                  >
+                    Codex
+                  </button>
+                  <button
+                    className={logFilter === 'reviews' ? 'primary' : ''}
+                    onClick={() => setLogFilter('reviews')}
+                  >
+                    Reviews &amp; Fixes ({dbLogs.reviews.length})
+                  </button>
+                </div>
+              </div>
+
+              {logFilter === 'reviews' ? (
+                dbLogs.reviews.length === 0 ? (
+                  <p className="muted">No code reviews recorded yet.</p>
+                ) : (
+                  dbLogs.reviews.map((r: any) => (
+                    <div key={r.id} className="card" style={{ background: '#0d1117' }}>
+                      <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
+                        <div>
+                          <strong>{r.task_key}</strong> — Review Attempt #{r.attempt_number}{' '}
+                          <span className={statusBadgeClass(r.decision)}>{r.decision}</span>
+                        </div>
+                        <span className="muted">{new Date(r.created_at).toLocaleString()}</span>
+                      </div>
+                      <p dir="auto" style={{ margin: '4px 0 8px' }}>{r.summary}</p>
+                      {r.issues?.length > 0 && (
+                        <ul>
+                          {r.issues.map((iss: any, i: number) => (
+                            <li key={i}>
+                              <strong>[{iss.severity}]</strong> {iss.file}: {iss.description}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                      {r.fix_prompt && (
+                        <details open>
+                          <summary>Corrective Prompt Sent from Claude → Codex</summary>
+                          <pre dir="auto">{r.fix_prompt}</pre>
+                        </details>
+                      )}
+                    </div>
+                  ))
+                )
+              ) : (
+                dbLogs.executions
+                  .filter((ex) => logFilter === 'all' || ex.agent_type === logFilter)
+                  .map((ex: any) => {
+                    const sec = ex.duration_ms ? `${Math.round(ex.duration_ms / 1000)}s` : 'running';
+                    return (
+                      <div key={ex.id} className="card" style={{ background: '#0d1117' }}>
+                        <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
+                          <div>
+                            <span
+                              className={`badge ${ex.agent_type === 'claude' ? 'purple' : 'info'}`}
+                              style={{ marginRight: 6 }}
+                            >
+                              {ex.agent_type.toUpperCase()}
+                            </span>
+                            <strong>{ex.phase}</strong>
+                            {ex.task_key && (
+                              <span className="muted" style={{ marginLeft: 8 }}>
+                                [{ex.task_key}: {ex.task_title}]
+                              </span>
+                            )}
+                            <span
+                              className={statusBadgeClass(
+                                ex.status === 'succeeded'
+                                  ? 'COMPLETED'
+                                  : ex.status === 'running'
+                                    ? 'IMPLEMENTING'
+                                    : 'FAILED',
+                              )}
+                              style={{ marginLeft: 8 }}
+                            >
+                              {ex.status} ({sec})
+                            </span>
+                          </div>
+                          <span className="muted">{new Date(ex.started_at).toLocaleString()}</span>
+                        </div>
+
+                        <details>
+                          <summary>Prompt Sent to {ex.agent_type.toUpperCase()}</summary>
+                          <pre dir="auto">{ex.prompt}</pre>
+                        </details>
+
+                        {ex.parsed_output && (
+                          <details style={{ marginTop: 6 }}>
+                            <summary>Structured Output</summary>
+                            <pre dir="auto">{JSON.stringify(ex.parsed_output, null, 2)}</pre>
+                          </details>
+                        )}
+
+                        {ex.error_message && (
+                          <div style={{ color: '#f85149', fontSize: 12, marginTop: 6 }}>
+                            Error: {ex.error_message}
+                          </div>
+                        )}
+
+                        {(ex.raw_stdout || ex.raw_stderr) && (
+                          <details style={{ marginTop: 6 }}>
+                            <summary>Raw Output / Stderr</summary>
+                            {ex.raw_stdout && <pre dir="auto">{ex.raw_stdout.slice(-8000)}</pre>}
+                            {ex.raw_stderr && <pre dir="auto">{ex.raw_stderr.slice(-4000)}</pre>}
+                          </details>
+                        )}
+                      </div>
+                    );
+                  })
+              )}
+            </div>
           )}
 
           {tab === 'refinement' && projectDetail && (
