@@ -198,7 +198,8 @@ export function App() {
       if (evt.type === 'agent.output') {
         const payload = evt.payload as { agentType?: 'claude' | 'codex'; chunk?: string };
         const agent = payload.agentType || 'claude';
-        const execKey = `${(evt.executionId as string) || 'default'}:${agent}`;
+        const execId = (evt.executionId as string) || 'default';
+        const execKey = `${execId}:${agent}`;
         const combined = (streamLineBufRef.current[execKey] || '') + (payload.chunk || '');
         const lines = combined.split('\n');
         streamLineBufRef.current[execKey] = lines.pop() ?? '';
@@ -206,7 +207,7 @@ export function App() {
         setLiveLogs((prev) => [...prev.slice(-150), `[${agent}] ${payload.chunk || ''}`]);
         const incoming: ActivityItem[] = [];
         for (const line of lines) {
-          incoming.push(...parseAgentLine(agent, line, ts));
+          incoming.push(...parseAgentLine(agent, line, ts, execId));
         }
         if (incoming.length > 0) {
           setActivityItems((prev) => mergeActivityItems(prev, incoming));

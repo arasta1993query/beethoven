@@ -37,6 +37,7 @@ export function parseAgentLine(
   agent: 'claude' | 'codex',
   line: string,
   timestamp: string,
+  executionId = 'default',
 ): ActivityItem[] {
   const trimmed = line.trim();
   if (!trimmed) return [];
@@ -86,7 +87,7 @@ export function parseAgentLine(
       return [
         {
           id: `${Date.now()}-${Math.random()}`,
-          itemKey: `codex-thinking-${parsed.turn_id || 'current'}`,
+          itemKey: `codex-thinking-${executionId}-${parsed.turn_id || 'current'}`,
           timestamp,
           agent,
           kind: 'thinking',
@@ -101,7 +102,7 @@ export function parseAgentLine(
       const isError =
         item.status === 'failed' ||
         (typeof item.exit_code === 'number' && item.exit_code !== 0);
-      const itemKey = item.id ? `codex-${item.id}` : undefined;
+      const itemKey = item.id ? `codex-${executionId}-${item.id}` : undefined;
 
       if (item.type === 'reasoning') {
         return [
