@@ -23,7 +23,7 @@ function parseBoolEnv(key: string, fallback: boolean): boolean {
 export interface AppConfig {
   port: number;
   host: string;
-  databaseUrl: string;
+  sqlitePath: string;
   apiToken: string;
   dashboardAdminUser: string;
   dashboardAdminPassword: string;
@@ -60,11 +60,11 @@ export function loadConfig(): AppConfig {
     process.env.ALLOWED_REPO_ROOTS || '/home/alireza:/tmp/beethoven-tests';
 
   return {
-    port: parseIntEnv('ORCHESTRATOR_PORT', 3000),
+    port: parseIntEnv('ORCHESTRATOR_PORT', 4710),
     host: process.env.ORCHESTRATOR_HOST || '127.0.0.1',
-    databaseUrl:
-      process.env.DATABASE_URL ||
-      'postgresql://beethoven:beethoven_dev_password@127.0.0.1:5433/beethoven',
+    sqlitePath: path.resolve(
+      process.env.SQLITE_DB_PATH || path.resolve(__dirname, '../../../data/beethoven.db'),
+    ),
     apiToken: process.env.ORCHESTRATOR_API_TOKEN || 'dev_token',
     dashboardAdminUser: process.env.DASHBOARD_ADMIN_USER || 'admin',
     dashboardAdminPassword: process.env.DASHBOARD_ADMIN_PASSWORD || 'admin',

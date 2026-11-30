@@ -5,13 +5,15 @@
 All commands run from `/home/alireza/MyProject/Beethoven` without `sudo`:
 
 ```bash
-./scripts/install.sh   # One-time setup: .env, deps, build, DB migration
-./scripts/start.sh     # One-command start (PostgreSQL, n8n, Orchestrator + Dashboard)
-./scripts/stop.sh      # Graceful shutdown (never kills unrelated Claude/Codex sessions)
-./scripts/restart.sh   # Clean stop + start
-./scripts/status.sh    # PID, Docker status, health check, Claude & Codex auth status
-./scripts/logs.sh      # Tail logs: ./scripts/logs.sh [orchestrator|n8n|postgres|all]
-./scripts/update.sh    # Rebuild orchestrator & dashboard and restart if running
+./scripts/install.sh           # One-time setup: .env, deps, build, SQLite migration
+./scripts/start.sh             # One-command start (n8n + Orchestrator + Dashboard on :4710)
+./scripts/enable-autostart.sh  # Enable automatic start on Ubuntu login (systemd --user)
+./scripts/stop.sh              # Graceful shutdown (never kills unrelated Claude/Codex sessions)
+./scripts/restart.sh           # Clean stop + start
+./scripts/status.sh            # Status, Docker health, /api/health, Claude & Codex auth
+./scripts/logs.sh              # Tail logs: ./scripts/logs.sh [orchestrator|n8n|all]
+./scripts/update.sh            # Rebuild orchestrator & dashboard and restart if running
+./scripts/uninstall.sh         # Complete clean removal (systemd, Docker, SQLite, logs, node_modules)
 ```
 
 ## 2. Optional Auto-Start on Login (Disabled by Default)

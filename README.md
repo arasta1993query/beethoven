@@ -12,23 +12,25 @@ No remote server, VPS, public domain, SSH tunnel, Antigravity runtime, Gemini, G
 ```bash
 cd /home/alireza/MyProject/Beethoven
 
-# 1. Install dependencies, generate local .env (chmod 600), build & migrate
+# 1. Install dependencies, generate local .env (chmod 600), build & migrate SQLite
 ./scripts/install.sh
 
-# 2. Start everything with one command
+# 2. Start manually OR enable automatic start on Ubuntu login
 ./scripts/start.sh
+./scripts/enable-autostart.sh
 
-# 3. Check status, logs, or stop cleanly
+# 3. Check status, logs, stop, or completely uninstall
 ./scripts/status.sh
 ./scripts/logs.sh
 ./scripts/stop.sh
+./scripts/uninstall.sh
 ```
 
 ## Local URLs (Loopback Only)
 
-- **Beethoven Dashboard**: `http://localhost:3000` (auto-falls back to another free port if 3000 is occupied; login credentials in `.env`)
-- **n8n Workflow Engine**: `http://localhost:5678` (import workflows from `n8n/workflows/`)
-- **PostgreSQL**: `127.0.0.1:5433`
+- **Beethoven Dashboard**: `http://localhost:4710` (leaves port `3000` free for your projects; credentials in `.env`)
+- **n8n Workflow Engine**: `http://localhost:5678` (SQLite-backed; import workflows from `n8n/workflows/`)
+- **Database**: Local SQLite WAL (`data/beethoven.db` — zero PostgreSQL container required)
 
 ## Official Agent Authentication
 

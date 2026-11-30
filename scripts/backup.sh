@@ -7,18 +7,28 @@ BACKUP_DIR="${1:-$ROOT_DIR/data/backups}"
 TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 
 mkdir -p "$BACKUP_DIR"
-source "$ROOT_DIR/.env"
+[ -f "$ROOT_DIR/.env" ] && source "$ROOT_DIR/.env"
 
-OUT_FILE="$BACKUP_DIR/beethoven-${TIMESTAMP}.sql.gz"
-docker exec beethoven-postgres pg_dump -U "${POSTGRES_USER:-beethoven}" -d "${POSTGRES_DB:-beethoven}" | gzip > "$OUT_FILE"
+DB_PATH="${SQLITE_DB_PATH:-$ROOT_DIR/data/beethoven.db}"
+OUT_FILE="$BACKUP_DIR/beethoven-${TIMESTAMP}.db.gz"
 
-N8N_FILE="$BACKUP_DIR/n8n-${TIMESTAMP}.sql.gz"
-docker exec beethoven-postgres pg_dump -U "${POSTGRES_USER:-beethoven}" -d n8n | gzip > "$N8N_FILE"
+if [ ! -f "$DB_PATH" ]; then
+  echo "ERROR: SQLite database not found at $DB_PATH"
+  exit 1
+fi
+
+# Safe SQLite online backup via Node's built-in node:sqlite VACUUM INTO
+TMP_COPY="$BACKUP_DIR/.beethoven-${TIMESTAMP}.db"
+node -e "
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(process.argv[1]);
+  db.prepare('VACUUM INTO ?').run(process.argv[2]);
+  db.close();
+" "$DB_PATH" "$TMP_COPY"
+gzip -c "$TMP_COPY" > "$OUT_FILE"
+rm -f "$TMP_COPY"
 
 # Keep latest 14 backups
-ls -tp "$BACKUP_DIR"/beethoven-*.sql.gz 2>/dev/null | tail -n +15 | xargs -r rm -f
-ls -tp "$BACKUP_DIR"/n8n-*.sql.gz 2>/dev/null | tail -n +15 | xargs -r rm -f
+ls -tp "$BACKUP_DIR"/beethoven-*.db.gz 2>/dev/null | tail -n +15 | xargs -r rm -f
 
-echo "Backup created:"
-echo "  $OUT_FILE"
-echo "  $N8N_FILE"
+echo "SQLite backup created: $OUT_FILE"

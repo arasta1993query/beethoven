@@ -7,11 +7,11 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MIGRATIONS_DIR = path.resolve(__dirname, '../../migrations');
 
 export async function runMigrations(): Promise<string[]> {
-  await pool.query(`
+  pool.exec(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
       version TEXT PRIMARY KEY,
-      applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    )
+      applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
   `);
 
   const files = (await fs.readdir(MIGRATIONS_DIR))
@@ -28,7 +28,7 @@ export async function runMigrations(): Promise<string[]> {
     if (applied.has(file)) continue;
     const sql = await fs.readFile(path.join(MIGRATIONS_DIR, file), 'utf8');
     await withTransaction(async (client) => {
-      await client.query(sql);
+      client.exec(sql);
       await client.query('INSERT INTO schema_migrations (version) VALUES ($1)', [file]);
     });
     newlyApplied.push(file);
@@ -43,7 +43,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
       console.log(
         applied.length
           ? `Applied migrations: ${applied.join(', ')}`
-          : 'Database schema is up to date.',
+          : 'SQLite schema is up to date.',
       );
       return pool.end();
     })

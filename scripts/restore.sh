@@ -2,15 +2,18 @@
 set -euo pipefail
 
 if [ $# -lt 1 ]; then
-  echo "Usage: $0 <path-to-beethoven-backup.sql.gz>"
+  echo "Usage: $0 <path-to-beethoven-backup.db.gz>"
   exit 1
 fi
 
 BACKUP_FILE="$1"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-source "$ROOT_DIR/.env"
+[ -f "$ROOT_DIR/.env" ] && source "$ROOT_DIR/.env"
 
-echo "Restoring $BACKUP_FILE into database ${POSTGRES_DB:-beethoven}..."
-gunzip -c "$BACKUP_FILE" | docker exec -i beethoven-postgres psql -U "${POSTGRES_USER:-beethoven}" -d "${POSTGRES_DB:-beethoven}"
-echo "Restore complete."
+DB_PATH="${SQLITE_DB_PATH:-$ROOT_DIR/data/beethoven.db}"
+
+"$SCRIPT_DIR/stop.sh" || true
+rm -f "${DB_PATH}-wal" "${DB_PATH}-shm"
+gunzip -c "$BACKUP_FILE" > "$DB_PATH"
+echo "Restored SQLite database to $DB_PATH."

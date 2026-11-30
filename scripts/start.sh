@@ -16,22 +16,29 @@ set +a
 PID_FILE="$ROOT_DIR/data/orchestrator.pid"
 mkdir -p "$ROOT_DIR/data/worktrees" "$ROOT_DIR/logs"
 
-# Prevent duplicate orchestrator instances
+# If systemd --user service is active, report it
+if systemctl --user is-active --quiet beethoven-orchestrator.service 2>/dev/null; then
+  echo "Beethoven Orchestrator is already running via systemd --user."
+  echo "Dashboard: http://localhost:${ORCHESTRATOR_PORT:-4710}"
+  exit 0
+fi
+
+# Prevent duplicate manual instances
 if [ -f "$PID_FILE" ]; then
   EXISTING_PID=$(cat "$PID_FILE" 2>/dev/null || true)
   if [ -n "$EXISTING_PID" ] && kill -0 "$EXISTING_PID" 2>/dev/null; then
     echo "Beethoven Orchestrator is already running (PID $EXISTING_PID)."
-    echo "Dashboard: http://localhost:${ORCHESTRATOR_PORT:-3000}"
+    echo "Dashboard: http://localhost:${ORCHESTRATOR_PORT:-4710}"
     exit 0
   fi
   rm -f "$PID_FILE"
 fi
 
-# Detect port conflict for Dashboard/API and pick next free port if preferred port is occupied
-PORT="${ORCHESTRATOR_PORT:-3000}"
+# Detect port conflict and pick next free port if preferred port is occupied
+PORT="${ORCHESTRATOR_PORT:-4710}"
 if ss -tln "( sport = :$PORT )" 2>/dev/null | grep -q ":$PORT"; then
   echo "WARNING: Preferred port $PORT is already in use; searching for an available port..."
-  for candidate in 3001 3002 4100 4101 4102; do
+  for candidate in 4711 4712 4713 10100 10101; do
     if ! ss -tln "( sport = :$candidate )" 2>/dev/null | grep -q ":$candidate"; then
       PORT="$candidate"
       echo "Using fallback port $PORT."
@@ -40,17 +47,10 @@ if ss -tln "( sport = :$PORT )" 2>/dev/null | grep -q ":$PORT"; then
   done
 fi
 
-echo "Starting local infrastructure (PostgreSQL + n8n)..."
-ORCHESTRATOR_PORT="$PORT" docker compose up -d postgres n8n
+echo "Starting local n8n (SQLite)..."
+ORCHESTRATOR_PORT="$PORT" docker compose up -d n8n
 
-for _ in $(seq 1 30); do
-  if docker exec beethoven-postgres pg_isready -q 2>/dev/null; then
-    break
-  fi
-  sleep 1
-done
-
-echo "Ensuring database migrations are up to date..."
+echo "Ensuring SQLite migrations are up to date..."
 (cd "$ROOT_DIR/orchestrator" && npm run migrate >/dev/null)
 
 echo "Starting Beethoven Orchestrator & Dashboard on http://127.0.0.1:${PORT} ..."
@@ -64,7 +64,7 @@ for _ in $(seq 1 25); do
     STARTED=true
     break
   fi
-  sleep 0.5
+  sleep 0.4
 done
 
 if [ "$STARTED" != "true" ]; then
@@ -79,7 +79,7 @@ echo "Beethoven is running locally!"
 echo "  Orchestrator PID : $NEW_PID"
 echo "  Dashboard URL    : http://localhost:${PORT}"
 echo "  n8n URL          : http://localhost:${N8N_HOST_PORT:-5678}"
-echo "  PostgreSQL       : 127.0.0.1:${POSTGRES_HOST_PORT:-5433}"
+echo "  SQLite Database  : ${SQLITE_DB_PATH:-$ROOT_DIR/data/beethoven.db}"
 echo ""
 echo "Agent diagnostics:"
 curl -sf -H "Authorization: Bearer ${ORCHESTRATOR_API_TOKEN}" "http://127.0.0.1:${PORT}/api/system/agents" | \

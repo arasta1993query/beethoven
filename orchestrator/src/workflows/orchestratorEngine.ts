@@ -690,16 +690,17 @@ export class OrchestratorEngine {
   }
 
   private async acquireTaskLease(taskId: string): Promise<boolean> {
+    const expiresAt = new Date(Date.now() + config.workerLeaseTtlMs).toISOString();
     const res = await query<{ id: string }>(
       `UPDATE tasks
        SET lease_owner = $1,
-           lease_expires_at = NOW() + ($2 || ' milliseconds')::interval,
+           lease_expires_at = $2,
            updated_at = NOW()
        WHERE id = $3
          AND status = 'TASK_READY'
          AND (lease_owner IS NULL OR lease_expires_at < NOW())
        RETURNING id`,
-      [this.instanceId, String(config.workerLeaseTtlMs), taskId],
+      [this.instanceId, expiresAt, taskId],
     );
     return res.rowCount === 1;
   }
@@ -707,11 +708,12 @@ export class OrchestratorEngine {
   private startLeaseHeartbeat(taskId: string): NodeJS.Timeout {
     const intervalMs = Math.max(5_000, Math.floor(config.workerLeaseTtlMs / 3));
     const timer = setInterval(() => {
+      const expiresAt = new Date(Date.now() + config.workerLeaseTtlMs).toISOString();
       query(
         `UPDATE tasks
-         SET lease_expires_at = NOW() + ($1 || ' milliseconds')::interval
+         SET lease_expires_at = $1
          WHERE id = $2 AND lease_owner = $3`,
-        [String(config.workerLeaseTtlMs), taskId, this.instanceId],
+        [expiresAt, taskId, this.instanceId],
       ).catch((err) => logger.warn({ err, taskId }, 'Lease heartbeat update failed'));
     }, intervalMs);
     timer.unref();

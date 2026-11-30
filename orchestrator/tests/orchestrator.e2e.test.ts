@@ -433,9 +433,10 @@ describe('Beethoven End-to-End Acceptance Suite', () => {
         requiresHumanApproval: false,
       });
     const task4Id = fakeTaskRes.body.task.id;
+    const expiredAt = new Date(Date.now() - 5 * 60 * 1000).toISOString();
     await query(
-      `UPDATE tasks SET status = 'IMPLEMENTING', lease_owner = 'dead-worker', lease_expires_at = NOW() - interval '5 minutes' WHERE id = $1`,
-      [task4Id],
+      `UPDATE tasks SET status = 'IMPLEMENTING', lease_owner = 'dead-worker', lease_expires_at = $1 WHERE id = $2`,
+      [expiredAt, task4Id],
     );
     const recRes = await request(app).post('/api/system/recover').set(auth);
     expect(recRes.status).toBe(200);

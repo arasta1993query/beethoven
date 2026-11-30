@@ -1,7 +1,7 @@
 {
   "name": "beethoven-orchestrator",
   "version": "1.0.0",
-  "description": "Deterministic AI Software Development Orchestrator for Claude Code CLI and OpenAI Codex CLI",
+  "description": "Local-First Deterministic AI Software Development Orchestrator for Claude Code CLI and OpenAI Codex CLI",
   "type": "module",
   "scripts": {
     "build": "tsc -p tsconfig.json",
@@ -16,7 +16,6 @@
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "helmet": "^8.1.0",
-    "pg": "^8.14.1",
     "pino": "^9.6.0",
     "ws": "^8.18.1",
     "zod": "^3.24.2"
@@ -25,7 +24,6 @@
     "@types/cors": "^2.8.17",
     "@types/express": "^5.0.1",
     "@types/node": "^22.14.0",
-    "@types/pg": "^8.11.11",
     "@types/supertest": "^6.0.3",
     "@types/ws": "^8.5.14",
     "supertest": "^7.0.0",

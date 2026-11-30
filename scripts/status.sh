@@ -11,10 +11,12 @@ if [ -f .env ]; then
 fi
 
 PID_FILE="$ROOT_DIR/data/orchestrator.pid"
-PORT="${ORCHESTRATOR_PORT:-3000}"
+PORT="${ORCHESTRATOR_PORT:-4710}"
 
 echo "=== Beethoven Local Status ==="
-if [ -f "$PID_FILE" ]; then
+if systemctl --user is-active --quiet beethoven-orchestrator.service 2>/dev/null; then
+  echo "Orchestrator : RUNNING (systemd --user, auto-start enabled: $(systemctl --user is-enabled beethoven-orchestrator.service 2>/dev/null || echo no))"
+elif [ -f "$PID_FILE" ]; then
   PID=$(cat "$PID_FILE" 2>/dev/null || true)
   if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
     echo "Orchestrator : RUNNING (PID $PID)"
@@ -25,6 +27,7 @@ else
   echo "Orchestrator : STOPPED"
 fi
 
+echo "Database     : SQLite (${SQLITE_DB_PATH:-$ROOT_DIR/data/beethoven.db})"
 echo ""
 echo "Docker Infrastructure:"
 docker compose ps
@@ -32,6 +35,7 @@ docker compose ps
 echo ""
 if curl -sf "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
   echo "Health Check : $(curl -sf "http://127.0.0.1:${PORT}/api/health")"
+  echo "Dashboard    : http://localhost:${PORT}"
   if [ -n "${ORCHESTRATOR_API_TOKEN:-}" ]; then
     echo "Agents       :"
     curl -sf -H "Authorization: Bearer ${ORCHESTRATOR_API_TOKEN}" "http://127.0.0.1:${PORT}/api/system/agents" | \
