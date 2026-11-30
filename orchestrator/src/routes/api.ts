@@ -281,7 +281,7 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
 
   // --- Interactive Refinement & Planning ---
   router.post('/projects/:id/refinement/message', async (req, res) => {
-    const { message, allowDocEdits } = req.body || {};
+    const { message, allowDocEdits, attachSessionId } = req.body || {};
     if (typeof message !== 'string' || !message.trim()) {
       res.status(400).json({ error: 'message is required' });
       return;
@@ -290,6 +290,9 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
       req.params.id,
       message.trim(),
       allowDocEdits !== false,
+      typeof attachSessionId === 'string' && attachSessionId.trim()
+        ? attachSessionId.trim()
+        : undefined,
     );
     res.json(result);
   });

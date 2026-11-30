@@ -43,7 +43,10 @@ export interface AppConfig {
   workerLeaseTtlMs: number;
   schedulerPollIntervalMs: number;
   defaultMaxConcurrentWorkers: number;
+  maxConcurrentClaudeExecutions: number;
   defaultMaxReviewAttempts: number;
+  worktreeRetentionHours: number;
+  logRetentionDays: number;
   n8nEnabled: boolean;
   n8nWebhookBaseUrl: string;
   telegramEnabled: boolean;
@@ -54,11 +57,11 @@ export interface AppConfig {
 
 export function loadConfig(): AppConfig {
   const allowedRootsRaw =
-    process.env.ALLOWED_REPO_ROOTS || '/home/alireza/MyProject:/tmp/beethoven-tests';
+    process.env.ALLOWED_REPO_ROOTS || '/home/alireza:/tmp/beethoven-tests';
 
   return {
-    port: parseIntEnv('ORCHESTRATOR_PORT', 4100),
-    host: process.env.ORCHESTRATOR_HOST || '0.0.0.0',
+    port: parseIntEnv('ORCHESTRATOR_PORT', 3000),
+    host: process.env.ORCHESTRATOR_HOST || '127.0.0.1',
     databaseUrl:
       process.env.DATABASE_URL ||
       'postgresql://beethoven:beethoven_dev_password@127.0.0.1:5433/beethoven',
@@ -88,7 +91,10 @@ export function loadConfig(): AppConfig {
     workerLeaseTtlMs: parseIntEnv('WORKER_LEASE_TTL_MS', 120_000),
     schedulerPollIntervalMs: parseIntEnv('SCHEDULER_POLL_INTERVAL_MS', 3_000),
     defaultMaxConcurrentWorkers: parseIntEnv('DEFAULT_MAX_CONCURRENT_WORKERS', 2),
+    maxConcurrentClaudeExecutions: parseIntEnv('MAX_CONCURRENT_CLAUDE_EXECUTIONS', 1),
     defaultMaxReviewAttempts: parseIntEnv('DEFAULT_MAX_REVIEW_ATTEMPTS', 5),
+    worktreeRetentionHours: parseIntEnv('WORKTREE_RETENTION_HOURS', 24),
+    logRetentionDays: parseIntEnv('LOG_RETENTION_DAYS', 14),
     n8nEnabled: parseBoolEnv('N8N_ENABLED', false),
     n8nWebhookBaseUrl: process.env.N8N_WEBHOOK_BASE_URL || 'http://127.0.0.1:5678',
     telegramEnabled: parseBoolEnv('TELEGRAM_ENABLED', false),

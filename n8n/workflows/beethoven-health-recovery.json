@@ -16,7 +16,7 @@
     {
       "parameters": {
         "method": "GET",
-        "url": "={{ $env.BEETHOVEN_API_URL || 'http://host.docker.internal:4100' }}/api/health",
+        "url": "={{ $env.BEETHOVEN_API_URL || 'http://127.0.0.1:3000' }}/api/health",
         "options": { "timeout": 10000 }
       },
       "id": "check-health",
@@ -28,7 +28,7 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "={{ $env.BEETHOVEN_API_URL || 'http://host.docker.internal:4100' }}/api/system/recover",
+        "url": "={{ $env.BEETHOVEN_API_URL || 'http://127.0.0.1:3000' }}/api/system/recover",
         "sendHeaders": true,
         "headerParameters": {
           "parameters": [

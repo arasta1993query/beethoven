@@ -91,9 +91,31 @@ export interface TaskRow {
   created_at: string;
 }
 
+class AsyncSemaphore {
+  private active = 0;
+  private readonly queue: Array<() => void> = [];
+
+  constructor(private readonly maxConcurrent: number) {}
+
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active >= this.maxConcurrent) {
+      await new Promise<void>((resolve) => this.queue.push(resolve));
+    }
+    this.active++;
+    try {
+      return await fn();
+    } finally {
+      this.active--;
+      const next = this.queue.shift();
+      if (next) next();
+    }
+  }
+}
+
 export class OrchestratorEngine {
   private readonly claude: IClaudeAdapter;
   private readonly codex: ICodexAdapter;
+  private readonly claudeSemaphore: AsyncSemaphore;
   private readonly instanceId: string;
   private pollTimer: NodeJS.Timeout | null = null;
   private ticking = false;
@@ -102,6 +124,7 @@ export class OrchestratorEngine {
   constructor(deps?: { claude?: IClaudeAdapter; codex?: ICodexAdapter }) {
     this.claude = deps?.claude ?? new ClaudeCliAdapter();
     this.codex = deps?.codex ?? new CodexCliAdapter();
+    this.claudeSemaphore = new AsyncSemaphore(Math.max(1, config.maxConcurrentClaudeExecutions));
     this.instanceId = `orch-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
   }
 
@@ -172,13 +195,53 @@ export class OrchestratorEngine {
     let recoveredTasks = 0;
     for (const task of activeRes.rows) {
       if (this.runningTasks.has(task.id)) continue;
-      // Preserve codex_session_id and worktree_path so resumption picks up seamlessly
+
+      // Reconcile Git state if interrupted during COMMITTING or PUSHING to avoid duplicate commits/merges
+      if ((task.status === 'COMMITTING' || task.status === 'PUSHING') && task.branch_name) {
+        const project = await this.getProject(task.project_id);
+        if (project) {
+          try {
+            const { stdout: mergedBranches } = await gitService.git(project.repo_path, [
+              'branch',
+              '--merged',
+              project.dev_branch,
+            ]);
+            const alreadyMerged = mergedBranches
+              .split('\n')
+              .map((b) => b.replace(/^\*?\s+/, '').trim())
+              .includes(task.branch_name);
+            if (alreadyMerged) {
+              const headHash = await gitService.getHeadCommit(project.repo_path);
+              await query(
+                `UPDATE tasks SET commit_hash = COALESCE(commit_hash, $1), lease_owner = NULL, lease_expires_at = NULL, completed_at = NOW(), updated_at = NOW() WHERE id = $2`,
+                [headHash, task.id],
+              );
+              await this.transitionTask(
+                task.project_id,
+                task.id,
+                task.status,
+                'COMPLETED',
+                'Reconciled after restart: task branch was already merged into development branch',
+                'recovery',
+                { commitHash: headHash },
+              );
+              recoveredTasks++;
+              continue;
+            }
+          } catch {
+            // Fall through to safe TASK_READY recovery
+          }
+        }
+      }
+
+      // Never assume an interrupted implementation/review succeeded; return to TASK_READY
+      // while preserving codex_session_id and worktree_path for seamless resumption.
       await this.transitionTask(
         task.project_id,
         task.id,
         task.status,
         'TASK_READY',
-        'Recovered interrupted task after restart; preserved worktree and session context',
+        'Recovered interrupted task after restart/sleep; preserved worktree and session context',
         'recovery',
       );
       await query(
@@ -277,16 +340,33 @@ export class OrchestratorEngine {
   // Interactive Refinement & Planning
   // -------------------------------------------------------------------------
 
-  async sendRefinementMessage(projectId: string, userMessage: string, allowDocEdits = true) {
+  async sendRefinementMessage(
+    projectId: string,
+    userMessage: string,
+    allowDocEdits = true,
+    attachExternalSessionId?: string,
+  ) {
     const project = await this.getProject(projectId);
     if (!project) throw new Error('Project not found');
 
-    // Find or create refinement session for this project
+    // Find, attach, or create refinement session for this project
     let session = await this.getLatestSession(projectId, null, 'claude', 'refinement');
-    const isNewSession = !session;
-    const requestedSessionId = session?.external_session_id || crypto.randomUUID();
+    let isNewSession = !session;
+    const requestedSessionId =
+      attachExternalSessionId || session?.external_session_id || crypto.randomUUID();
 
-    if (!session) {
+    if (attachExternalSessionId && (!session || session.external_session_id !== attachExternalSessionId)) {
+      const ins = await query<{ id: string }>(
+        `INSERT INTO agent_sessions (project_id, agent_type, role, external_session_id, working_dir, status)
+         VALUES ($1, 'claude', 'refinement', $2, $3, 'active') RETURNING id`,
+        [projectId, attachExternalSessionId, project.repo_path],
+      );
+      session = {
+        id: ins.rows[0].id,
+        external_session_id: attachExternalSessionId,
+      };
+      isNewSession = false; // Resume the attached session ID
+    } else if (!session) {
       const ins = await query<{ id: string }>(
         `INSERT INTO agent_sessions (project_id, agent_type, role, external_session_id, working_dir, status)
          VALUES ($1, 'claude', 'refinement', $2, $3, 'active') RETURNING id`,
@@ -1589,49 +1669,56 @@ export class OrchestratorEngine {
     });
 
     const adapter = params.agentType === 'claude' ? this.claude : this.codex;
-    const result = await adapter.run({
-      workingDir: params.workingDir,
-      prompt: params.prompt,
-      sessionId: params.externalSessionId,
-      resumeSessionId: params.resumeExternalSessionId,
-      model: params.model,
-      jsonSchema: params.jsonSchema,
-      systemPrompt: params.systemPrompt,
-      readOnly: params.readOnly,
-      allowedTools: params.allowedTools,
-      executionId,
-      onSpawn: (pid, child) => {
-        processRegistry.register({
-          executionId,
-          taskId: params.taskId ?? undefined,
-          projectId: params.projectId,
-          pid,
-          child,
-          startedAt: Date.now(),
-        });
-        query(`UPDATE agent_executions SET pid = $1 WHERE id = $2`, [pid, executionId]).catch(
-          () => {},
-        );
-      },
-      onStdout: (chunk) => {
-        eventBus.emitEvent({
-          type: 'agent.output',
-          projectId: params.projectId,
-          taskId: params.taskId ?? undefined,
-          executionId,
-          payload: { stream: 'stdout', agentType: params.agentType, chunk },
-        });
-      },
-      onStderr: (chunk) => {
-        eventBus.emitEvent({
-          type: 'agent.output',
-          projectId: params.projectId,
-          taskId: params.taskId ?? undefined,
-          executionId,
-          payload: { stream: 'stderr', agentType: params.agentType, chunk },
-        });
-      },
-    });
+    const executeRun = () =>
+      adapter.run({
+        workingDir: params.workingDir,
+        prompt: params.prompt,
+        sessionId: params.externalSessionId,
+        resumeSessionId: params.resumeExternalSessionId,
+        model: params.model,
+        jsonSchema: params.jsonSchema,
+        systemPrompt: params.systemPrompt,
+        readOnly: params.readOnly,
+        allowedTools: params.allowedTools,
+        executionId,
+        onSpawn: (pid, child) => {
+          processRegistry.register({
+            executionId,
+            taskId: params.taskId ?? undefined,
+            projectId: params.projectId,
+            pid,
+            child,
+            startedAt: Date.now(),
+          });
+          query(`UPDATE agent_executions SET pid = $1 WHERE id = $2`, [pid, executionId]).catch(
+            () => {},
+          );
+        },
+        onStdout: (chunk) => {
+          eventBus.emitEvent({
+            type: 'agent.output',
+            projectId: params.projectId,
+            taskId: params.taskId ?? undefined,
+            executionId,
+            payload: { stream: 'stdout', agentType: params.agentType, chunk },
+          });
+        },
+        onStderr: (chunk) => {
+          eventBus.emitEvent({
+            type: 'agent.output',
+            projectId: params.projectId,
+            taskId: params.taskId ?? undefined,
+            executionId,
+            payload: { stream: 'stderr', agentType: params.agentType, chunk },
+          });
+        },
+      });
+
+    // Enforce maxConcurrentClaudeExecutions (default 1) for workstation resource safety
+    const result =
+      params.agentType === 'claude'
+        ? await this.claudeSemaphore.run(executeRun)
+        : await executeRun();
 
     processRegistry.unregister(executionId);
 

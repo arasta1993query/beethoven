@@ -1,71 +1,64 @@
-# Beethoven Operational Runbook
+# Beethoven Local Operations & Recovery Runbook
 
-## 1. Service Management
+## 1. Local Lifecycle Commands
 
-### Docker Infrastructure (PostgreSQL, n8n, Dashboard)
+All commands run from `/home/alireza/MyProject/Beethoven` without `sudo`:
+
 ```bash
-cd /home/alireza/MyProject/Beethoven
-docker compose ps
-docker compose up -d
-docker compose restart dashboard
-docker compose logs -f postgres n8n dashboard
+./scripts/install.sh   # One-time setup: .env, deps, build, DB migration
+./scripts/start.sh     # One-command start (PostgreSQL, n8n, Orchestrator + Dashboard)
+./scripts/stop.sh      # Graceful shutdown (never kills unrelated Claude/Codex sessions)
+./scripts/restart.sh   # Clean stop + start
+./scripts/status.sh    # PID, Docker status, health check, Claude & Codex auth status
+./scripts/logs.sh      # Tail logs: ./scripts/logs.sh [orchestrator|n8n|postgres|all]
+./scripts/update.sh    # Rebuild orchestrator & dashboard and restart if running
 ```
 
-### Host Orchestrator Daemon (`systemd --user`)
+## 2. Optional Auto-Start on Login (Disabled by Default)
+
+Beethoven does **not** auto-start at login by default. If you want it to start automatically with your desktop session:
+
 ```bash
-systemctl --user status beethoven-orchestrator.service
-systemctl --user restart beethoven-orchestrator.service
-systemctl --user stop beethoven-orchestrator.service
-tail -f /home/alireza/MyProject/Beethoven/logs/orchestrator.log
+mkdir -p ~/.config/systemd/user
+cp scripts/beethoven-orchestrator.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now beethoven-orchestrator.service
 ```
 
-## 2. Database Migrations
+To disable again:
 ```bash
-cd /home/alireza/MyProject/Beethoven/orchestrator
-npm run migrate
+systemctl --user disable --now beethoven-orchestrator.service
 ```
 
-## 3. Backup & Recovery
+## 3. Workstation Sleep, Suspend & Reboot Behavior
 
-### Automated/Manual Backup
+- **During sleep/suspend**: Active Claude or Codex CLI subprocesses pause or time out when the workstation sleeps.
+- **After wake/reboot**:
+  1. Run `./scripts/start.sh` (if stopped).
+  2. Beethoven automatically runs `recoverInterruptedWork()`:
+     - Reconciles orphaned Beethoven-owned PIDs without affecting your interactive Claude/Codex terminals.
+     - Detects if a task interrupted during commit/push was already merged into `dev_branch` (preventing duplicate commits/pushes).
+     - Returns incomplete tasks to `TASK_READY` while preserving their `codex_session_id` and Git worktree so verification and review resume cleanly.
+
+## 4. Backup & Restore
+
 ```bash
-/home/alireza/MyProject/Beethoven/scripts/backup.sh
-```
-Creates compressed dumps of both `beethoven` and `n8n` PostgreSQL databases in `data/backups/` and retains the latest 14 backups.
+# Backup both beethoven and n8n PostgreSQL databases (retains latest 14)
+./scripts/backup.sh
 
-### Restore
-```bash
-systemctl --user stop beethoven-orchestrator.service
-/home/alireza/MyProject/Beethoven/scripts/restore.sh /home/alireza/MyProject/Beethoven/data/backups/beethoven-<timestamp>.sql.gz
-systemctl --user start beethoven-orchestrator.service
-```
-
-### Crash / Restart Recovery
-On startup, the orchestrator automatically runs `recoverInterruptedWork()`:
-- Marks orphaned `running` executions whose PID is dead as `failed`.
-- Releases expired worker leases (`lease_expires_at < NOW()`).
-- Returns interrupted tasks to `TASK_READY` while preserving their `codex_session_id` and `worktree_path`.
-
-You can also trigger recovery manually via API:
-```bash
-curl -X POST http://127.0.0.1:4100/api/system/recover \
-  -H "Authorization: Bearer $ORCHESTRATOR_API_TOKEN"
+# Restore from a backup
+./scripts/stop.sh
+docker compose up -d postgres
+./scripts/restore.sh data/backups/beethoven-<timestamp>.sql.gz
+./scripts/start.sh
 ```
 
-## 4. Troubleshooting
+## 5. Troubleshooting
 
-| Symptom | Cause | Resolution |
+| Symptom | Cause | Fix |
 | :--- | :--- | :--- |
-| Dashboard shows `Claude: Auth Needed` | Claude Code CLI not logged in | Run `$CLAUDE_CLI_PATH auth login` interactively on the server |
-| Dashboard shows `Codex: Auth Needed` | ChatGPT session expired | Run `$CODEX_CLI_PATH login` interactively on the server |
-| Project paused with `rate_limit` gate | Agent subscription quota hit | Wait for quota reset, then approve the `rate_limit` gate in Dashboard |
-| Task paused with `merge_conflict` | Parallel branch conflicted with `dev_branch` | Resolve conflict in repo, commit, then click Retry in Dashboard |
-| `Repository path is outside ALLOWED_REPO_ROOTS` | Path not authorized | Add parent directory to `ALLOWED_REPO_ROOTS` in `.env` and restart orchestrator |
-| Dirty working tree error | Uncommitted manual changes in repo | Commit or stash local changes in the target repository |
-
-## 5. Importing n8n Workflows
-1. Open `http://127.0.0.1:5678` (via SSH tunnel if remote).
-2. Import:
-   - `n8n/workflows/beethoven-event-router.json`
-   - `n8n/workflows/beethoven-health-recovery.json`
-3. Activate both workflows.
+| Port 3000 already in use | Another local dev server is running | `./scripts/start.sh` automatically selects the next free port (3001, 3002, 4100...) |
+| `Claude: Auth Needed` | Claude Code CLI not logged in | Run `/home/alireza/.config/Claude/claude-code/2.1.330/d53a3f9aab93/claude auth login` |
+| `Codex: Auth Needed` | ChatGPT session expired | Run `/usr/lib/chatgpt/resources/codex login` |
+| `Repository path is outside ALLOWED_REPO_ROOTS` | Repo outside authorized directories | Add parent folder to `ALLOWED_REPO_ROOTS` in `.env` and run `./scripts/restart.sh` |
+| Dirty working tree error | Uncommitted local edits in target repo | Commit or stash your edits before running autonomous tasks |

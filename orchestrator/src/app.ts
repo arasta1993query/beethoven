@@ -1,11 +1,16 @@
 import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import helmet from 'helmet';
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { createApiRouter, verifyAuthToken } from './routes/api.js';
 import { eventBus, logger, type LiveEvent } from './services/logger.js';
 import type { OrchestratorEngine } from './workflows/orchestratorEngine.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export function createApp(engine: OrchestratorEngine) {
   const app = express();
@@ -15,6 +20,19 @@ export function createApp(engine: OrchestratorEngine) {
   app.use(express.json({ limit: '5mb' }));
 
   app.use('/api', createApiRouter(engine));
+
+  // Serve locally built Dashboard SPA directly (no separate Nginx container needed)
+  const dashboardDist = path.resolve(__dirname, '../../dashboard/dist');
+  if (fs.existsSync(dashboardDist)) {
+    app.use(express.static(dashboardDist));
+    app.get('*', (req, res, next) => {
+      if (req.path.startsWith('/api') || req.path.startsWith('/ws')) {
+        next();
+        return;
+      }
+      res.sendFile(path.join(dashboardDist, 'index.html'));
+    });
+  }
 
   // Global error handler
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {

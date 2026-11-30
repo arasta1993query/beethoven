@@ -33,6 +33,7 @@ export function App() {
 
   // Refinement chat state
   const [chatInput, setChatInput] = useState('');
+  const [attachSessionId, setAttachSessionId] = useState('');
   const [planInstructions, setPlanInstructions] = useState('');
 
   // New project form state
@@ -509,6 +510,33 @@ export function App() {
                 </table>
               </div>
 
+              {projectDetail.tasks.length > 0 && (
+                <div className="card">
+                  <h4>Task Dependency Graph</h4>
+                  <div className="row" style={{ alignItems: 'stretch' }}>
+                    {projectDetail.tasks.map((t: any) => (
+                      <div
+                        key={t.id}
+                        className="card"
+                        style={{ margin: 0, minWidth: 190, cursor: 'pointer', flex: '0 1 auto' }}
+                        onClick={() => setSelectedTaskId(t.id)}
+                      >
+                        <div className="row" style={{ justifyContent: 'space-between' }}>
+                          <strong>{t.task_key}</strong>
+                          <span className={statusBadgeClass(t.status)}>{t.status}</span>
+                        </div>
+                        <div style={{ fontSize: 12, marginTop: 4 }}>{t.title}</div>
+                        <div className="muted" style={{ marginTop: 4 }}>
+                          {(t.dependencies || []).length > 0
+                            ? `Depends on: ${(t.dependencies || []).join(', ')}`
+                            : 'Root task (no prerequisites)'}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <div className="grid-2">
                 <div className="card">
                   <h4>Active Git Worktrees ({projectDetail.worktrees?.length || 0})</h4>
@@ -557,6 +585,14 @@ export function App() {
                   </div>
                 ))}
               </div>
+              <div className="field" style={{ maxWidth: 420 }}>
+                <label>Attach Existing Claude Code Session ID (optional — leave blank for new/current)</label>
+                <input
+                  placeholder="e.g. 550e8400-e29b-41d4-a716-446655440000"
+                  value={attachSessionId}
+                  onChange={(e) => setAttachSessionId(e.target.value)}
+                />
+              </div>
               <div className="row" style={{ marginBottom: 14 }}>
                 <textarea
                   rows={3}
@@ -571,7 +607,10 @@ export function App() {
                     runAction(async () => {
                       await apiFetch(`/projects/${projectDetail.project.id}/refinement/message`, {
                         method: 'POST',
-                        body: JSON.stringify({ message: chatInput }),
+                        body: JSON.stringify({
+                          message: chatInput,
+                          attachSessionId: attachSessionId.trim() || undefined,
+                        }),
                       });
                       setChatInput('');
                     })
