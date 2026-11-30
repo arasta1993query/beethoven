@@ -142,6 +142,22 @@ export class OrchestratorEngine {
   private ticking = false;
   private readonly runningTasks = new Set<string>();
   private readonly planningProjects = new Set<string>();
+  private readonly integrationQueues = new Map<string, Promise<void>>();
+
+  private async withProjectIntegrationQueue<T>(projectId: string, fn: () => Promise<T>): Promise<T> {
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const prev = this.integrationQueues.get(projectId) ?? Promise.resolve();
+    this.integrationQueues.set(projectId, prev.then(() => next));
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
 
   constructor(deps?: { claude?: IClaudeAdapter; codex?: ICodexAdapter }) {
     this.claude = deps?.claude ?? new ClaudeCliAdapter();
@@ -1565,65 +1581,66 @@ export class OrchestratorEngine {
         }
       }
 
-      // 4. COMMITTING & INTEGRATING CODE INTO DEV BRANCH FIRST (prevents parallel docs merge conflicts!)
-      const currentState = (await this.getTask(taskId))?.status || 'REVIEWING';
-      await this.transitionTask(
-        projectId,
-        taskId,
-        currentState,
-        'COMMITTING',
-        priorApproved
-          ? 'Resuming already-approved task directly into commit & integration'
-          : 'Committing and integrating approved code changes',
-      );
+      // 4-6. Strict per-project FIFO integration queue:
+      // Only ONE task merges into dev_branch, updates docs, runs post-merge verification, and pushes at a time.
+      const integratedCommitHash = await this.withProjectIntegrationQueue(projectId, async () => {
+        const currentState = (await this.getTask(taskId))?.status || 'REVIEWING';
+        await this.transitionTask(
+          projectId,
+          taskId,
+          currentState,
+          'COMMITTING',
+          priorApproved
+            ? 'Resuming already-approved task directly into commit & integration queue'
+            : 'Committing and integrating approved code changes (queued)',
+        );
 
-      const commitMsg =
-        gitPolicy.commitConvention === 'conventional'
-          ? `feat(${task.task_key.toLowerCase()}): ${task.title}`
-          : `${task.task_key}: ${task.title}`;
+        const commitMsg =
+          gitPolicy.commitConvention === 'conventional'
+            ? `feat(${task.task_key.toLowerCase()}): ${task.title}`
+            : `${task.task_key}: ${task.title}`;
 
-      if (gitPolicy.autoCommit) {
-        await gitService.commitWorktreeChanges(worktreePath, commitMsg);
-      }
+        if (gitPolicy.autoCommit) {
+          await gitService.commitWorktreeChanges(worktreePath, commitMsg);
+        }
 
-      const mergeRes = await gitService.integrateTaskBranch({
-        repoPath: project.repo_path,
-        devBranch: project.dev_branch,
-        taskBranch: branchName,
-        mergeStrategy: gitPolicy.mergeStrategy,
-        commitMessage: `merge(${task.task_key.toLowerCase()}): ${task.title}`,
-      });
+        const mergeRes = await gitService.integrateTaskBranch({
+          repoPath: project.repo_path,
+          devBranch: project.dev_branch,
+          taskBranch: branchName,
+          mergeStrategy: gitPolicy.mergeStrategy,
+          commitMessage: `merge(${task.task_key.toLowerCase()}): ${task.title}`,
+        });
 
-      if (!mergeRes.merged) {
+        if (!mergeRes.merged) {
+          await this.transitionTask(
+            projectId,
+            taskId,
+            'COMMITTING',
+            'AWAITING_HUMAN',
+            mergeRes.conflict
+              ? `Merge conflict in files: ${mergeRes.conflictFiles.join(', ')}`
+              : mergeRes.error || 'Merge failed',
+          );
+          await this.createApprovalGate({
+            projectId,
+            taskId,
+            gateType: 'merge_conflict',
+            title: `Merge issue integrating ${task.task_key} into ${project.dev_branch}`,
+            description: mergeRes.error || `Conflicting files: ${mergeRes.conflictFiles.join(', ')}`,
+            payload: { conflictFiles: mergeRes.conflictFiles },
+          });
+          return null;
+        }
+
+        // 5. UPDATING_DOCUMENTATION (Claude) sequentially on dev_branch
         await this.transitionTask(
           projectId,
           taskId,
           'COMMITTING',
-          'AWAITING_HUMAN',
-          mergeRes.conflict
-            ? `Merge conflict in files: ${mergeRes.conflictFiles.join(', ')}`
-            : mergeRes.error || 'Merge failed',
+          'UPDATING_DOCUMENTATION',
+          'Updating project documentation on development branch after integration',
         );
-        await this.createApprovalGate({
-          projectId,
-          taskId,
-          gateType: 'merge_conflict',
-          title: `Merge issue integrating ${task.task_key} into ${project.dev_branch}`,
-          description: mergeRes.error || `Conflicting files: ${mergeRes.conflictFiles.join(', ')}`,
-          payload: { conflictFiles: mergeRes.conflictFiles },
-        });
-        return;
-      }
-
-      // 5. UPDATING_DOCUMENTATION (Claude) sequentially on dev_branch under repo lock
-      await this.transitionTask(
-        projectId,
-        taskId,
-        'COMMITTING',
-        'UPDATING_DOCUMENTATION',
-        'Updating project documentation on development branch after integration',
-      );
-      await gitService.withRepoLock(project.repo_path, async () => {
         await this.runClaudeDocsUpdate({
           project,
           task: (await this.getTask(taskId))!,
@@ -1637,79 +1654,84 @@ export class OrchestratorEngine {
             `docs(${task.task_key.toLowerCase()}): update project documentation`,
           );
         }
+
+        // If dev_branch moved during parallel work, run post-merge integration tests
+        const finalCommands =
+          task.verification_commands.length > 0
+            ? task.verification_commands
+            : project.verification_commands;
+        if (mergeRes.alteredReviewedCode && finalCommands.length > 0) {
+          const postMergeVerif = await runVerificationCommands({
+            workingDir: project.repo_path,
+            commands: finalCommands,
+            allowedPrefixes: project.allowed_command_prefixes,
+          });
+          if (!postMergeVerif.allPassed) {
+            await this.transitionTask(
+              projectId,
+              taskId,
+              'UPDATING_DOCUMENTATION',
+              'AWAITING_HUMAN',
+              'Post-merge integration tests failed on development branch',
+            );
+            await this.createApprovalGate({
+              projectId,
+              taskId,
+              gateType: 'human_intervention',
+              title: `Post-merge integration test failure for ${task.task_key}`,
+              description: 'Integration tests failed after merging parallel task into dev branch.',
+              payload: { results: postMergeVerif.results },
+            });
+            return null;
+          }
+        }
+
+        const commitHash = await gitService.getHeadCommit(project.repo_path);
+        await query(`UPDATE tasks SET commit_hash = $1, updated_at = NOW() WHERE id = $2`, [
+          commitHash,
+          taskId,
+        ]);
+
+        // 6. PUSHING
+        await this.transitionTask(
+          projectId,
+          taskId,
+          'UPDATING_DOCUMENTATION',
+          'PUSHING',
+          'Pushing approved changes',
+        );
+        if (gitPolicy.autoPush) {
+          try {
+            await gitService.pushBranch({
+              repoPath: project.repo_path,
+              branch: project.dev_branch,
+              gitPolicy,
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            await this.transitionTask(
+              projectId,
+              taskId,
+              'PUSHING',
+              'AWAITING_HUMAN',
+              `Git push failed: ${msg}`,
+            );
+            await this.createApprovalGate({
+              projectId,
+              taskId,
+              gateType: 'human_intervention',
+              title: `Git push failed for ${task.task_key}`,
+              description: msg,
+            });
+            return null;
+          }
+        }
+
+        return commitHash;
       });
 
-      // If dev_branch moved during parallel work, run post-merge integration tests
-      const finalCommands =
-        task.verification_commands.length > 0
-          ? task.verification_commands
-          : project.verification_commands;
-      if (mergeRes.alteredReviewedCode && finalCommands.length > 0) {
-        const postMergeVerif = await runVerificationCommands({
-          workingDir: project.repo_path,
-          commands: finalCommands,
-          allowedPrefixes: project.allowed_command_prefixes,
-        });
-        if (!postMergeVerif.allPassed) {
-          await this.transitionTask(
-            projectId,
-            taskId,
-            'UPDATING_DOCUMENTATION',
-            'AWAITING_HUMAN',
-            'Post-merge integration tests failed on development branch',
-          );
-          await this.createApprovalGate({
-            projectId,
-            taskId,
-            gateType: 'human_intervention',
-            title: `Post-merge integration test failure for ${task.task_key}`,
-            description: 'Integration tests failed after merging parallel task into dev branch.',
-            payload: { results: postMergeVerif.results },
-          });
-          return;
-        }
-      }
-
-      const commitHash = await gitService.getHeadCommit(project.repo_path);
-      await query(`UPDATE tasks SET commit_hash = $1, updated_at = NOW() WHERE id = $2`, [
-        commitHash,
-        taskId,
-      ]);
-
-      // 6. PUSHING
-      await this.transitionTask(
-        projectId,
-        taskId,
-        'UPDATING_DOCUMENTATION',
-        'PUSHING',
-        'Pushing approved changes',
-      );
-      if (gitPolicy.autoPush) {
-        try {
-          await gitService.pushBranch({
-            repoPath: project.repo_path,
-            branch: project.dev_branch,
-            gitPolicy,
-          });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          await this.transitionTask(
-            projectId,
-            taskId,
-            'PUSHING',
-            'AWAITING_HUMAN',
-            `Git push failed: ${msg}`,
-          );
-          await this.createApprovalGate({
-            projectId,
-            taskId,
-            gateType: 'human_intervention',
-            title: `Git push failed for ${task.task_key}`,
-            description: msg,
-          });
-          return;
-        }
-      }
+      if (!integratedCommitHash) return;
+      const commitHash = integratedCommitHash;
 
       // Cleanup worktree after successful integration
       await gitService.removeTaskWorktree(project.repo_path, worktreePath).catch(() => {});
