@@ -3,7 +3,8 @@ import { apiFetch, connectLiveSocket, getToken, setToken } from './api/client';
 import {
   type ActivityItem,
   LiveActivityPanel,
-  parseAgentChunk,
+  mergeActivityItems,
+  parseAgentLine,
 } from './components/LiveActivityPanel';
 import { TaskDetailModal } from './components/TaskDetailModal';
 
@@ -43,6 +44,7 @@ export function App() {
   const [liveLogs, setLiveLogs] = useState<string[]>([]);
   const [activityItems, setActivityItems] = useState<ActivityItem[]>([]);
   const [activityOpen, setActivityOpen] = useState(false);
+  const streamLineBufRef = useRef<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [runningMilestoneKey, setRunningMilestoneKey] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState('');
@@ -147,10 +149,18 @@ export function App() {
       if (evt.type === 'agent.output') {
         const payload = evt.payload as { agentType?: 'claude' | 'codex'; chunk?: string };
         const agent = payload.agentType || 'claude';
+        const execKey = `${(evt.executionId as string) || 'default'}:${agent}`;
+        const combined = (streamLineBufRef.current[execKey] || '') + (payload.chunk || '');
+        const lines = combined.split('\n');
+        streamLineBufRef.current[execKey] = lines.pop() ?? '';
+
         setLiveLogs((prev) => [...prev.slice(-150), `[${agent}] ${payload.chunk || ''}`]);
-        const parsedItems = parseAgentChunk(agent, payload.chunk || '', ts);
-        if (parsedItems.length > 0) {
-          setActivityItems((prev) => [...prev.slice(-200), ...parsedItems]);
+        const incoming: ActivityItem[] = [];
+        for (const line of lines) {
+          incoming.push(...parseAgentLine(agent, line, ts));
+        }
+        if (incoming.length > 0) {
+          setActivityItems((prev) => mergeActivityItems(prev, incoming));
         }
       } else {
         setLiveLogs((prev) => [
