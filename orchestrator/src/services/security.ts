@@ -34,15 +34,19 @@ export function assertAllowedRepoPath(repoPath: string): string {
   return resolved;
 }
 
-export interface ParsedVerificationCommand {
+export interface ParsedVerificationStep {
   subdir?: string;
   command: string;
 }
 
+export interface ParsedVerificationCommand {
+  steps: ParsedVerificationStep[];
+}
+
 /**
- * Safely parses an optional leading `cd <safe-relative-dir> && <command>` prefix
- * for monorepos (e.g. `cd backend && dotnet build -warnaserror`) without allowing
- * arbitrary shell chaining or path traversal.
+ * Safely parses `&&`-chained verification commands (e.g.
+ * `cd backend && dotnet tool restore && dotnet build -warnaserror`) into individual
+ * validated steps without invoking a shell or allowing arbitrary shell operators.
  */
 export function parseVerificationCommand(raw: string): {
   valid: boolean;
@@ -54,32 +58,46 @@ export function parseVerificationCommand(raw: string): {
     return { valid: false, reason: 'Empty command' };
   }
 
-  let subdir: string | undefined;
-  let actualCommand = trimmed;
-
-  const cdMatch = trimmed.match(/^cd\s+([A-Za-z0-9._/-]+)\s*&&\s*(.+)$/);
-  if (cdMatch) {
-    const dir = cdMatch[1];
-    if (path.isAbsolute(dir) || dir.split('/').includes('..')) {
-      return {
-        valid: false,
-        reason: `Unsafe directory in cd prefix (must be relative without '..'): ${dir}`,
-      };
-    }
-    subdir = dir;
-    actualCommand = cdMatch[2].trim();
+  // Split ONLY on `&&` (all other shell operators like `;`, `|`, `$`, `` ` ``, `<`, `>`, single `&` remain forbidden)
+  const segments = trimmed.split(/\s*&&\s*/).filter(Boolean);
+  if (segments.length === 0) {
+    return { valid: false, reason: 'Empty command' };
   }
 
-  for (const pattern of FORBIDDEN_SHELL_PATTERNS) {
-    if (pattern.test(actualCommand)) {
-      return {
-        valid: false,
-        reason: `Command contains forbidden shell operator or unsafe pattern: ${trimmed}`,
-      };
+  const steps: ParsedVerificationStep[] = [];
+  let currentSubdir: string | undefined;
+
+  for (const seg of segments) {
+    const cdMatch = seg.match(/^cd\s+([A-Za-z0-9._/-]+)$/);
+    if (cdMatch) {
+      const dir = cdMatch[1];
+      if (path.isAbsolute(dir) || dir.split('/').includes('..')) {
+        return {
+          valid: false,
+          reason: `Unsafe directory in cd prefix (must be relative without '..'): ${dir}`,
+        };
+      }
+      currentSubdir = currentSubdir ? path.posix.join(currentSubdir, dir) : dir;
+      continue;
     }
+
+    for (const pattern of FORBIDDEN_SHELL_PATTERNS) {
+      if (pattern.test(seg)) {
+        return {
+          valid: false,
+          reason: `Command contains forbidden shell operator or unsafe pattern: ${trimmed}`,
+        };
+      }
+    }
+
+    steps.push({ subdir: currentSubdir, command: seg });
   }
 
-  return { valid: true, parsed: { subdir, command: actualCommand } };
+  if (steps.length === 0) {
+    return { valid: false, reason: `Command has no executable step: ${trimmed}` };
+  }
+
+  return { valid: true, parsed: { steps } };
 }
 
 export function validateVerificationCommand(
@@ -90,16 +108,18 @@ export function validateVerificationCommand(
   if (!parsedRes.valid || !parsedRes.parsed) {
     return { valid: false, reason: parsedRes.reason };
   }
-  const actual = parsedRes.parsed.command;
-  const hasAllowedPrefix = allowedPrefixes.some((prefix) => {
-    const normalized = prefix.trim();
-    return actual === normalized || actual.startsWith(prefix);
-  });
-  if (!hasAllowedPrefix) {
-    return {
-      valid: false,
-      reason: `Command "${actual}" does not match project allowed command prefixes (${allowedPrefixes.join(', ')})`,
-    };
+  for (const step of parsedRes.parsed.steps) {
+    const actual = step.command;
+    const hasAllowedPrefix = allowedPrefixes.some((prefix) => {
+      const normalized = prefix.trim();
+      return actual === normalized || actual.startsWith(prefix);
+    });
+    if (!hasAllowedPrefix) {
+      return {
+        valid: false,
+        reason: `Command "${actual}" does not match project allowed command prefixes (${allowedPrefixes.join(', ')})`,
+      };
+    }
   }
   return { valid: true, parsed: parsedRes.parsed };
 }

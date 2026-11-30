@@ -106,6 +106,7 @@ describe('Security Policies', () => {
     const prefixes = ['npm ', 'node ', 'dotnet ', 'flutter '];
     expect(validateVerificationCommand('npm test', prefixes).valid).toBe(true);
     expect(validateVerificationCommand('cd backend && dotnet build -warnaserror', prefixes).valid).toBe(true);
+    expect(validateVerificationCommand('cd backend && dotnet tool restore && dotnet ef migrations list', prefixes).valid).toBe(true);
     expect(validateVerificationCommand('cd apps/mobile && flutter test', prefixes).valid).toBe(true);
     expect(validateVerificationCommand('cd ../outside && dotnet test', prefixes).valid).toBe(false);
     expect(validateVerificationCommand('cd backend && dotnet test && rm -rf /', prefixes).valid).toBe(false);

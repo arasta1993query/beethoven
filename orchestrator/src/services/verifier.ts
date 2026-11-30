@@ -48,25 +48,42 @@ export async function runVerificationCommands(params: {
     }
 
     const baseDir = path.resolve(params.workingDir);
-    const effectiveCwd = policy.parsed.subdir
-      ? path.resolve(baseDir, policy.parsed.subdir)
-      : baseDir;
-    if (effectiveCwd !== baseDir && !effectiveCwd.startsWith(baseDir + path.sep)) {
-      results.push({
-        command,
-        passed: false,
-        exitCode: null,
-        stdout: '',
-        stderr: '',
-        durationMs: 0,
-        policyRejected: true,
-        error: `Resolved subdirectory escapes worktree: ${policy.parsed.subdir}`,
-      });
-      continue;
+    let combinedStdout = '';
+    let combinedStderr = '';
+    let totalDurationMs = 0;
+    let lastExitCode: number | null = 0;
+    let passed = true;
+    let errorMsg: string | undefined;
+
+    for (const step of policy.parsed.steps) {
+      const effectiveCwd = step.subdir ? path.resolve(baseDir, step.subdir) : baseDir;
+      if (effectiveCwd !== baseDir && !effectiveCwd.startsWith(baseDir + path.sep)) {
+        passed = false;
+        lastExitCode = null;
+        errorMsg = `Resolved subdirectory escapes worktree: ${step.subdir}`;
+        break;
+      }
+      const stepRes = await executeSafeCommand(step.command, effectiveCwd, timeoutMs);
+      totalDurationMs += stepRes.durationMs;
+      if (stepRes.stdout) combinedStdout += (combinedStdout ? '\n' : '') + stepRes.stdout;
+      if (stepRes.stderr) combinedStderr += (combinedStderr ? '\n' : '') + stepRes.stderr;
+      lastExitCode = stepRes.exitCode;
+      if (!stepRes.passed) {
+        passed = false;
+        errorMsg = stepRes.error;
+        break;
+      }
     }
 
-    const result = await executeSafeCommand(policy.parsed.command, effectiveCwd, timeoutMs);
-    results.push({ ...result, command });
+    results.push({
+      command,
+      passed,
+      exitCode: lastExitCode,
+      stdout: combinedStdout.slice(-64_000),
+      stderr: combinedStderr.slice(-64_000),
+      durationMs: totalDurationMs,
+      error: errorMsg,
+    });
   }
 
   return {
