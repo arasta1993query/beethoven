@@ -57,6 +57,12 @@ export function createApp(engine: OrchestratorEngine) {
         ws.send(JSON.stringify(evt));
       }
     };
+
+    // Replay recent live events so refreshing the browser preserves Live Activity history
+    for (const past of eventBus.getRecentEvents()) {
+      onEvent(past);
+    }
+
     eventBus.on('event', onEvent);
     ws.on('close', () => {
       eventBus.off('event', onEvent);

@@ -117,20 +117,22 @@ export class ClaudeCliAdapter implements IClaudeAdapter {
       args.push('--allowedTools', options.allowedTools.join(','));
     }
 
-    // End variadic flags (--tools / --allowedTools) before passing the positional prompt
-    args.push('--', options.prompt);
-
     return new Promise<AgentExecutionResult>((resolve) => {
       let stdout = '';
       let stderr = '';
       let timedOut = false;
       let settled = false;
 
+      // Pipe prompt via stdin to avoid Linux MAX_ARG_STRLEN (spawn E2BIG) on large diffs/prompts
       const child = spawn(this.binaryPath, args, {
         cwd: options.workingDir,
         env: this.buildEnv(),
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: ['pipe', 'pipe', 'pipe'],
       });
+      child.stdin.on('error', () => {
+        // Ignore EPIPE if child exits early
+      });
+      child.stdin.end(options.prompt, 'utf8');
 
       if (child.pid && options.onSpawn) {
         options.onSpawn(child.pid, child);

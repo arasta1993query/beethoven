@@ -96,7 +96,8 @@ export class CodexCliAdapter implements ICodexAdapter {
         await fs.writeFile(schemaFile, JSON.stringify(options.jsonSchema), 'utf8');
         args.push('--output-schema', schemaFile);
       }
-      args.push(options.resumeSessionId, options.prompt);
+      // Pass '-' so Codex reads the prompt from stdin (avoids Linux spawn E2BIG on large prompts)
+      args.push(options.resumeSessionId, '-');
     } else {
       args.push('--json', '-C', options.workingDir, '-o', lastMessageFile);
       if (options.readOnly) {
@@ -110,7 +111,7 @@ export class CodexCliAdapter implements ICodexAdapter {
         await fs.writeFile(schemaFile, JSON.stringify(options.jsonSchema), 'utf8');
         args.push('--output-schema', schemaFile);
       }
-      args.push(options.prompt);
+      args.push('-');
     }
 
     return new Promise<AgentExecutionResult>((resolve) => {
@@ -123,8 +124,12 @@ export class CodexCliAdapter implements ICodexAdapter {
       const child = spawn(this.binaryPath, args, {
         cwd: options.workingDir,
         env: this.buildEnv(),
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: ['pipe', 'pipe', 'pipe'],
       });
+      child.stdin.on('error', () => {
+        // Ignore EPIPE if child exits early
+      });
+      child.stdin.end(options.prompt, 'utf8');
 
       if (child.pid && options.onSpawn) {
         options.onSpawn(child.pid, child);

@@ -42,9 +42,24 @@ export function App() {
   const [tab, setTab] = useState<'roadmap' | 'execution' | 'refinement' | 'settings' | 'approvals' | 'notifications' | 'new'>('roadmap');
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [liveLogs, setLiveLogs] = useState<string[]>([]);
-  const [activityItems, setActivityItems] = useState<ActivityItem[]>([]);
+  const [activityItems, setActivityItems] = useState<ActivityItem[]>(() => {
+    try {
+      const saved = sessionStorage.getItem('beethoven_live_activity');
+      return saved ? (JSON.parse(saved) as ActivityItem[]) : [];
+    } catch {
+      return [];
+    }
+  });
   const [activityOpen, setActivityOpen] = useState(false);
   const streamLineBufRef = useRef<Record<string, string>>({});
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem('beethoven_live_activity', JSON.stringify(activityItems.slice(-200)));
+    } catch {
+      // ignore quota errors
+    }
+  }, [activityItems]);
   const [busy, setBusy] = useState(false);
   const [runningMilestoneKey, setRunningMilestoneKey] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState('');
@@ -1304,7 +1319,10 @@ export function App() {
         onClose={() => setActivityOpen(false)}
         items={activityItems}
         activeProcesses={agentsHealth?.activeProcesses || []}
-        onClear={() => setActivityItems([])}
+        onClear={() => {
+          setActivityItems([]);
+          sessionStorage.removeItem('beethoven_live_activity');
+        }}
       />
 
       {selectedTaskId && (

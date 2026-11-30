@@ -27,12 +27,23 @@ export interface LiveEvent {
 }
 
 class OrchestratorEventBus extends EventEmitter {
+  private readonly history: LiveEvent[] = [];
+  private readonly maxHistory = 400;
+
   emitEvent(event: Omit<LiveEvent, 'timestamp'>): void {
     const full: LiveEvent = {
       ...event,
       timestamp: new Date().toISOString(),
     };
+    this.history.push(full);
+    if (this.history.length > this.maxHistory) {
+      this.history.shift();
+    }
     this.emit('event', full);
+  }
+
+  getRecentEvents(): LiveEvent[] {
+    return [...this.history];
   }
 }
 
