@@ -1,0 +1,16 @@
+[Unit]
+Description=Beethoven AI Software Development Orchestrator
+After=network.target docker.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/alireza/MyProject/Beethoven/orchestrator
+EnvironmentFile=/home/alireza/MyProject/Beethoven/.env
+ExecStart=/usr/local/bin/node /home/alireza/MyProject/Beethoven/orchestrator/dist/index.js
+Restart=always
+RestartSec=5
+StandardOutput=append:/home/alireza/MyProject/Beethoven/logs/orchestrator.log
+StandardError=append:/home/alireza/MyProject/Beethoven/logs/orchestrator.err.log
+
+[Install]
+WantedBy=default.target

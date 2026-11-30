@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+*/node_modules/
+
+# Build outputs
+dist/
+*/dist/
+build/
+
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+*.key
+*.pem
+
+# Runtime data & logs
+data/
+logs/
+worktrees/
+*.log
+
+# OS & editor
+.DS_Store
+.vscode/
+.idea/

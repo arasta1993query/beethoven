@@ -1,0 +1,707 @@
+import { useEffect, useState } from 'react';
+import { apiFetch, connectLiveSocket, getToken, setToken } from './api/client';
+import { TaskDetailModal } from './components/TaskDetailModal';
+
+function statusBadgeClass(status: string): string {
+  if (['COMPLETED', 'ACTIVE', 'approved'].includes(status)) return 'badge ok';
+  if (['FAILED', 'CANCELLED', 'rejected', 'rate_limited', 'auth_expired'].includes(status))
+    return 'badge err';
+  if (['AWAITING_HUMAN', 'AWAITING_PLAN_APPROVAL', 'PAUSED', 'FIXING'].includes(status))
+    return 'badge warn';
+  if (['IMPLEMENTING', 'VERIFYING', 'REVIEWING', 'UPDATING_DOCUMENTATION'].includes(status))
+    return 'badge purple';
+  return 'badge info';
+}
+
+export function App() {
+  const [authed, setAuthed] = useState(Boolean(getToken()));
+  const [username, setUsername] = useState('admin');
+  const [password, setPassword] = useState('');
+  const [loginError, setLoginError] = useState('');
+
+  const [agentsHealth, setAgentsHealth] = useState<any>(null);
+  const [projects, setProjects] = useState<any[]>([]);
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [projectDetail, setProjectDetail] = useState<any>(null);
+  const [notifications, setNotifications] = useState<any[]>([]);
+  const [approvals, setApprovals] = useState<any[]>([]);
+  const [tab, setTab] = useState<'execution' | 'refinement' | 'approvals' | 'notifications' | 'new'>('execution');
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [liveLogs, setLiveLogs] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [bannerError, setBannerError] = useState('');
+
+  // Refinement chat state
+  const [chatInput, setChatInput] = useState('');
+  const [planInstructions, setPlanInstructions] = useState('');
+
+  // New project form state
+  const [newProj, setNewProj] = useState({
+    name: '',
+    repoPath: '',
+    devBranch: 'develop',
+    claudeModel: '',
+    codexModel: '',
+    verificationCommands: 'npm test',
+    maxConcurrentWorkers: 2,
+    maxReviewAttempts: 5,
+    autoCommit: true,
+    autoPush: true,
+    initializeGitIfMissing: false,
+  });
+
+  async function refreshAll() {
+    try {
+      const [h, p, a, n] = await Promise.all([
+        apiFetch<any>('/system/agents'),
+        apiFetch<{ projects: any[] }>('/projects'),
+        apiFetch<{ approvals: any[] }>('/approvals'),
+        apiFetch<{ notifications: any[] }>('/notifications'),
+      ]);
+      setAgentsHealth(h);
+      setProjects(p.projects);
+      setApprovals(a.approvals);
+      setNotifications(n.notifications);
+      if (!selectedProjectId && p.projects.length > 0) {
+        setSelectedProjectId(p.projects[0].id);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message === 'Unauthorized') {
+        setAuthed(false);
+      }
+    }
+  }
+
+  async function refreshProject(id: string) {
+    try {
+      const detail = await apiFetch<any>(`/projects/${id}`);
+      setProjectDetail(detail);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  useEffect(() => {
+    if (!authed) return;
+    void refreshAll();
+    const timer = setInterval(() => {
+      void refreshAll();
+      if (selectedProjectId) void refreshProject(selectedProjectId);
+    }, 5000);
+
+    const ws = connectLiveSocket((evt) => {
+      if (evt.type === 'agent.output') {
+        const payload = evt.payload as { agentType?: string; chunk?: string };
+        setLiveLogs((prev) => [...prev.slice(-150), `[${payload.agentType}] ${payload.chunk || ''}`]);
+      } else {
+        setLiveLogs((prev) => [
+          ...prev.slice(-150),
+          `[${evt.type}] ${JSON.stringify(evt.payload)}`,
+        ]);
+        void refreshAll();
+        if (selectedProjectId) void refreshProject(selectedProjectId);
+      }
+    });
+
+    return () => {
+      clearInterval(timer);
+      ws?.close();
+    };
+  }, [authed, selectedProjectId]);
+
+  useEffect(() => {
+    if (authed && selectedProjectId) {
+      void refreshProject(selectedProjectId);
+    }
+  }, [authed, selectedProjectId]);
+
+  async function handleLogin(e: React.FormEvent) {
+    e.preventDefault();
+    setLoginError('');
+    try {
+      const res = await apiFetch<{ token: string }>('/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ username, password }),
+      });
+      setToken(res.token);
+      setAuthed(true);
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : 'Login failed');
+    }
+  }
+
+  async function runAction(fn: () => Promise<void>) {
+    setBusy(true);
+    setBannerError('');
+    try {
+      await fn();
+      await refreshAll();
+      if (selectedProjectId) await refreshProject(selectedProjectId);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!authed) {
+    return (
+      <div className="login-box">
+        <h2 style={{ marginTop: 0 }}>Beethoven Orchestrator</h2>
+        <p className="muted">Sign in to manage Claude Code & Codex autonomous workflows.</p>
+        <form onSubmit={handleLogin}>
+          <div className="field">
+            <label>Username</label>
+            <input value={username} onChange={(e) => setUsername(e.target.value)} />
+          </div>
+          <div className="field">
+            <label>Password</label>
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+            />
+          </div>
+          {loginError && <p style={{ color: '#f85149', fontSize: 13 }}>{loginError}</p>}
+          <button type="submit" className="primary" style={{ width: '100%' }}>
+            Sign In
+          </button>
+        </form>
+      </div>
+    );
+  }
+
+  const pendingApprovalsCount = approvals.filter((a) => a.status === 'pending').length;
+  const unreadNotifsCount = notifications.filter((n) => !n.read_at).length;
+
+  return (
+    <div>
+      <header className="topbar">
+        <div className="row">
+          <h1>Beethoven</h1>
+          <span className="muted">Claude Code + Codex Orchestrator</span>
+        </div>
+        <div className="badges">
+          <span className={agentsHealth?.claude?.authenticated ? 'badge ok' : 'badge err'}>
+            Claude: {agentsHealth?.claude?.authenticated ? 'Ready' : 'Auth Needed'}
+          </span>
+          <span className={agentsHealth?.codex?.authenticated ? 'badge ok' : 'badge err'}>
+            Codex: {agentsHealth?.codex?.authenticated ? 'Ready' : 'Auth Needed'}
+          </span>
+          <button onClick={() => setTab('approvals')}>
+            Approvals ({pendingApprovalsCount})
+          </button>
+          <button onClick={() => setTab('notifications')}>
+            Alerts ({unreadNotifsCount})
+          </button>
+          <button
+            onClick={() => {
+              setToken(null);
+              setAuthed(false);
+            }}
+          >
+            Sign Out
+          </button>
+        </div>
+      </header>
+
+      <div className="layout">
+        <aside className="sidebar">
+          <button className="primary" onClick={() => setTab('new')}>
+            + Register / New Project
+          </button>
+          <div className="muted">Projects ({projects.length})</div>
+          {projects.map((p) => (
+            <div
+              key={p.id}
+              className={`project-item ${p.id === selectedProjectId ? 'selected' : ''}`}
+              onClick={() => {
+                setSelectedProjectId(p.id);
+                if (tab === 'new') setTab('execution');
+              }}
+            >
+              <div className="row" style={{ justifyContent: 'space-between' }}>
+                <strong>{p.name}</strong>
+                <span className={statusBadgeClass(p.status)}>{p.status}</span>
+              </div>
+              <div className="muted" style={{ marginTop: 4 }}>
+                {p.completed_tasks ?? 0}/{p.total_tasks ?? 0} tasks | branch: {p.dev_branch}
+              </div>
+            </div>
+          ))}
+        </aside>
+
+        <main className="main">
+          {bannerError && (
+            <div className="card" style={{ borderColor: '#f85149' }}>
+              <strong>Error:</strong> {bannerError}
+            </div>
+          )}
+
+          <div className="tabs">
+            <button
+              className={tab === 'execution' ? 'active' : ''}
+              onClick={() => setTab('execution')}
+            >
+              Active Execution
+            </button>
+            <button
+              className={tab === 'refinement' ? 'active' : ''}
+              onClick={() => setTab('refinement')}
+            >
+              Interactive Refinement
+            </button>
+            <button
+              className={tab === 'approvals' ? 'active' : ''}
+              onClick={() => setTab('approvals')}
+            >
+              Human Approvals ({pendingApprovalsCount})
+            </button>
+            <button
+              className={tab === 'notifications' ? 'active' : ''}
+              onClick={() => setTab('notifications')}
+            >
+              Notifications ({unreadNotifsCount})
+            </button>
+          </div>
+
+          {tab === 'new' && (
+            <div className="card" style={{ maxWidth: 680 }}>
+              <h3>Create or Register Project</h3>
+              <div className="grid-2">
+                <div className="field">
+                  <label>Project Name</label>
+                  <input
+                    value={newProj.name}
+                    onChange={(e) => setNewProj({ ...newProj, name: e.target.value })}
+                    placeholder="My Service"
+                  />
+                </div>
+                <div className="field">
+                  <label>Repository Path (must be under ALLOWED_REPO_ROOTS)</label>
+                  <input
+                    value={newProj.repoPath}
+                    onChange={(e) => setNewProj({ ...newProj, repoPath: e.target.value })}
+                    placeholder="/home/alireza/MyProject/my-repo"
+                  />
+                </div>
+                <div className="field">
+                  <label>Development Branch</label>
+                  <input
+                    value={newProj.devBranch}
+                    onChange={(e) => setNewProj({ ...newProj, devBranch: e.target.value })}
+                  />
+                </div>
+                <div className="field">
+                  <label>Verification Commands (one per line)</label>
+                  <textarea
+                    rows={2}
+                    value={newProj.verificationCommands}
+                    onChange={(e) =>
+                      setNewProj({ ...newProj, verificationCommands: e.target.value })
+                    }
+                  />
+                </div>
+                <div className="field">
+                  <label>Claude Model (optional)</label>
+                  <input
+                    value={newProj.claudeModel}
+                    onChange={(e) => setNewProj({ ...newProj, claudeModel: e.target.value })}
+                    placeholder="default"
+                  />
+                </div>
+                <div className="field">
+                  <label>Codex Model (optional)</label>
+                  <input
+                    value={newProj.codexModel}
+                    onChange={(e) => setNewProj({ ...newProj, codexModel: e.target.value })}
+                    placeholder="default"
+                  />
+                </div>
+                <div className="field">
+                  <label>Max Concurrent Codex Workers</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={16}
+                    value={newProj.maxConcurrentWorkers}
+                    onChange={(e) =>
+                      setNewProj({ ...newProj, maxConcurrentWorkers: Number(e.target.value) })
+                    }
+                  />
+                </div>
+                <div className="field">
+                  <label>Max Review Attempts</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={20}
+                    value={newProj.maxReviewAttempts}
+                    onChange={(e) =>
+                      setNewProj({ ...newProj, maxReviewAttempts: Number(e.target.value) })
+                    }
+                  />
+                </div>
+              </div>
+              <div className="row" style={{ marginBottom: 12 }}>
+                <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                  <input
+                    type="checkbox"
+                    style={{ width: 'auto' }}
+                    checked={newProj.autoCommit}
+                    onChange={(e) => setNewProj({ ...newProj, autoCommit: e.target.checked })}
+                  />
+                  Auto Commit
+                </label>
+                <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                  <input
+                    type="checkbox"
+                    style={{ width: 'auto' }}
+                    checked={newProj.autoPush}
+                    onChange={(e) => setNewProj({ ...newProj, autoPush: e.target.checked })}
+                  />
+                  Auto Push
+                </label>
+                <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                  <input
+                    type="checkbox"
+                    style={{ width: 'auto' }}
+                    checked={newProj.initializeGitIfMissing}
+                    onChange={(e) =>
+                      setNewProj({ ...newProj, initializeGitIfMissing: e.target.checked })
+                    }
+                  />
+                  Initialize Git if missing
+                </label>
+              </div>
+              <button
+                className="primary"
+                disabled={busy}
+                onClick={() =>
+                  runAction(async () => {
+                    const res = await apiFetch<{ project: any }>('/projects', {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        name: newProj.name,
+                        repoPath: newProj.repoPath,
+                        devBranch: newProj.devBranch,
+                        claudeModel: newProj.claudeModel || null,
+                        codexModel: newProj.codexModel || null,
+                        maxConcurrentWorkers: newProj.maxConcurrentWorkers,
+                        maxReviewAttempts: newProj.maxReviewAttempts,
+                        verificationCommands: newProj.verificationCommands
+                          .split('\n')
+                          .map((s) => s.trim())
+                          .filter(Boolean),
+                        gitPolicy: {
+                          autoCommit: newProj.autoCommit,
+                          autoPush: newProj.autoPush,
+                          allowMainPush: false,
+                        },
+                        initializeGitIfMissing: newProj.initializeGitIfMissing,
+                      }),
+                    });
+                    setSelectedProjectId(res.project.id);
+                    setTab('refinement');
+                  })
+                }
+              >
+                Create Project
+              </button>
+            </div>
+          )}
+
+          {tab === 'execution' && projectDetail && (
+            <>
+              <div className="card">
+                <div className="row" style={{ justifyContent: 'space-between' }}>
+                  <div>
+                    <h2 style={{ margin: 0 }}>{projectDetail.project.name}</h2>
+                    <div className="muted">
+                      Milestone: <strong>{projectDetail.project.current_milestone}</strong> | Repo:{' '}
+                      <code>{projectDetail.project.repo_path}</code> | Branch:{' '}
+                      <code>{projectDetail.project.dev_branch}</code> | Workers:{' '}
+                      {projectDetail.project.max_concurrent_workers}
+                    </div>
+                  </div>
+                  <div className="row">
+                    {projectDetail.project.status === 'AWAITING_PLAN_APPROVAL' && (
+                      <button
+                        className="success"
+                        disabled={busy}
+                        onClick={() =>
+                          runAction(() =>
+                            apiFetch(`/projects/${projectDetail.project.id}/plan/approve`, {
+                              method: 'POST',
+                              body: JSON.stringify({ startImmediately: true }),
+                            }),
+                          )
+                        }
+                      >
+                        Approve Plan & Start
+                      </button>
+                    )}
+                    {projectDetail.project.status === 'ACTIVE' ? (
+                      <button
+                        disabled={busy}
+                        onClick={() =>
+                          runAction(() =>
+                            apiFetch(`/projects/${projectDetail.project.id}/pause`, {
+                              method: 'POST',
+                            }),
+                          )
+                        }
+                      >
+                        Pause Scheduling
+                      </button>
+                    ) : (
+                      ['PAUSED', 'AWAITING_HUMAN'].includes(projectDetail.project.status) && (
+                        <button
+                          className="primary"
+                          disabled={busy}
+                          onClick={() =>
+                            runAction(() =>
+                              apiFetch(`/projects/${projectDetail.project.id}/resume`, {
+                                method: 'POST',
+                              }),
+                            )
+                          }
+                        >
+                          Resume Autonomous Dev
+                        </button>
+                      )
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="card">
+                <h4>Tasks ({projectDetail.tasks.length})</h4>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>ID</th>
+                      <th>Title</th>
+                      <th>Status</th>
+                      <th>Deps</th>
+                      <th>Reviews</th>
+                      <th>Worktree / Branch</th>
+                      <th>Commit</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {projectDetail.tasks.map((t: any) => (
+                      <tr
+                        key={t.id}
+                        style={{ cursor: 'pointer' }}
+                        onClick={() => setSelectedTaskId(t.id)}
+                      >
+                        <td><strong>{t.task_key}</strong></td>
+                        <td>{t.title}</td>
+                        <td><span className={statusBadgeClass(t.status)}>{t.status}</span></td>
+                        <td className="muted">{(t.dependencies || []).join(', ') || '—'}</td>
+                        <td>{t.review_attempts}/{t.max_review_attempts || projectDetail.project.max_review_attempts}</td>
+                        <td className="muted">{t.branch_name || '—'}</td>
+                        <td className="muted">{t.commit_hash ? t.commit_hash.slice(0, 8) : '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="grid-2">
+                <div className="card">
+                  <h4>Active Git Worktrees ({projectDetail.worktrees?.length || 0})</h4>
+                  {(projectDetail.worktrees || []).map((w: any, i: number) => (
+                    <div key={i} className="muted" style={{ marginBottom: 4 }}>
+                      <code>{w.path}</code> ({w.branch || 'detached'})
+                    </div>
+                  ))}
+                </div>
+                <div className="card">
+                  <h4>Agent Sessions ({projectDetail.sessions?.length || 0})</h4>
+                  {(projectDetail.sessions || []).slice(0, 8).map((s: any) => (
+                    <div key={s.id} className="muted" style={{ marginBottom: 4 }}>
+                      <strong>{s.agent_type}</strong>/{s.role}: <code>{s.external_session_id || 'pending'}</code> [{s.status}]
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="card">
+                <div className="row" style={{ justifyContent: 'space-between' }}>
+                  <h4 style={{ margin: 0 }}>Live Agent Output & Events</h4>
+                  <button onClick={() => setLiveLogs([])}>Clear</button>
+                </div>
+                <pre>{liveLogs.join('\n') || 'Listening for live events...'}</pre>
+              </div>
+            </>
+          )}
+
+          {tab === 'refinement' && projectDetail && (
+            <div className="card">
+              <h3>Interactive Refinement with Claude Code — {projectDetail.project.name}</h3>
+              <p className="muted">
+                Discuss requirements, architecture, and docs with Claude. Implementation will NOT
+                start until you generate and explicitly approve the plan.
+              </p>
+              <div style={{ maxHeight: 360, overflowY: 'auto', marginBottom: 12 }}>
+                {(projectDetail.refinementMessages || []).map((m: any) => (
+                  <div
+                    key={m.id}
+                    className="card"
+                    style={{ background: m.role === 'user' ? '#132238' : '#0d1117' }}
+                  >
+                    <div className="muted">{m.role.toUpperCase()}</div>
+                    <div style={{ whiteSpace: 'pre-wrap' }}>{m.content}</div>
+                  </div>
+                ))}
+              </div>
+              <div className="row" style={{ marginBottom: 14 }}>
+                <textarea
+                  rows={3}
+                  placeholder="Describe requirements, architecture decisions, or ask Claude to update docs/..."
+                  value={chatInput}
+                  onChange={(e) => setChatInput(e.target.value)}
+                />
+                <button
+                  className="primary"
+                  disabled={busy || !chatInput.trim()}
+                  onClick={() =>
+                    runAction(async () => {
+                      await apiFetch(`/projects/${projectDetail.project.id}/refinement/message`, {
+                        method: 'POST',
+                        body: JSON.stringify({ message: chatInput }),
+                      });
+                      setChatInput('');
+                    })
+                  }
+                >
+                  Send to Claude
+                </button>
+              </div>
+
+              <hr style={{ borderColor: '#30363d' }} />
+              <h4>Complete Refinement & Generate Implementation Plan</h4>
+              <div className="row">
+                <input
+                  placeholder="Optional milestone focus / extra planning notes..."
+                  value={planInstructions}
+                  onChange={(e) => setPlanInstructions(e.target.value)}
+                />
+                <button
+                  className="success"
+                  disabled={busy}
+                  onClick={() =>
+                    runAction(async () => {
+                      await apiFetch(`/projects/${projectDetail.project.id}/plan/generate`, {
+                        method: 'POST',
+                        body: JSON.stringify({ additionalInstructions: planInstructions }),
+                      });
+                      setTab('execution');
+                    })
+                  }
+                >
+                  Generate Structured Plan
+                </button>
+              </div>
+            </div>
+          )}
+
+          {tab === 'approvals' && (
+            <div className="card">
+              <h3>Human Approval Gates</h3>
+              {approvals.length === 0 && <p className="muted">No approvals recorded.</p>}
+              {approvals.map((a) => (
+                <div key={a.id} className="card">
+                  <div className="row" style={{ justifyContent: 'space-between' }}>
+                    <div>
+                      <strong>{a.title}</strong>{' '}
+                      <span className={statusBadgeClass(a.status)}>{a.status}</span>
+                      <div className="muted">
+                        Project: {a.project_name} {a.task_key ? `| Task: ${a.task_key}` : ''} | Gate:{' '}
+                        {a.gate_type}
+                      </div>
+                    </div>
+                    {a.status === 'pending' && (
+                      <div className="row">
+                        <button
+                          className="success"
+                          disabled={busy}
+                          onClick={() =>
+                            runAction(() =>
+                              apiFetch(`/approvals/${a.id}/resolve`, {
+                                method: 'POST',
+                                body: JSON.stringify({ decision: 'approved' }),
+                              }),
+                            )
+                          }
+                        >
+                          Approve
+                        </button>
+                        <button
+                          className="danger"
+                          disabled={busy}
+                          onClick={() =>
+                            runAction(() =>
+                              apiFetch(`/approvals/${a.id}/resolve`, {
+                                method: 'POST',
+                                body: JSON.stringify({ decision: 'rejected' }),
+                              }),
+                            )
+                          }
+                        >
+                          Reject
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  <p style={{ whiteSpace: 'pre-wrap' }}>{a.description}</p>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {tab === 'notifications' && (
+            <div className="card">
+              <h3>Notifications</h3>
+              {notifications.map((n) => (
+                <div key={n.id} className="card">
+                  <div className="row" style={{ justifyContent: 'space-between' }}>
+                    <div>
+                      <strong>{n.title}</strong>{' '}
+                      <span className={statusBadgeClass(n.severity)}>{n.severity}</span>
+                      <span className="muted" style={{ marginLeft: 8 }}>
+                        {new Date(n.created_at).toLocaleString()}
+                      </span>
+                    </div>
+                    {!n.read_at && (
+                      <button
+                        onClick={() =>
+                          runAction(() => apiFetch(`/notifications/${n.id}/read`, { method: 'POST' }))
+                        }
+                      >
+                        Mark Read
+                      </button>
+                    )}
+                  </div>
+                  <p>{n.message}</p>
+                </div>
+              ))}
+            </div>
+          )}
+        </main>
+      </div>
+
+      {selectedTaskId && (
+        <TaskDetailModal
+          taskId={selectedTaskId}
+          onClose={() => setSelectedTaskId(null)}
+          onUpdated={() => {
+            if (selectedProjectId) void refreshProject(selectedProjectId);
+          }}
+        />
+      )}
+    </div>
+  );
+}

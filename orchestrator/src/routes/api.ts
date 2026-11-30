@@ -1,0 +1,501 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { Router, type NextFunction, type Request, type Response } from 'express';
+import { config } from '../config/env.js';
+import { checkDbHealth, query } from '../db/pool.js';
+import { gitService } from '../git/gitService.js';
+import {
+  CreateProjectSchema,
+  TaskDefinitionSchema,
+  UpdateProjectSchema,
+  UpdateTaskSchema,
+} from '../schemas/contracts.js';
+import { processRegistry } from '../services/processRegistry.js';
+import { assertAllowedRepoPath, slugify } from '../services/security.js';
+import type { OrchestratorEngine } from '../workflows/orchestratorEngine.js';
+
+const activeDashboardTokens = new Map<string, number>();
+
+export function verifyAuthToken(token: string | undefined): boolean {
+  if (!token) return false;
+  if (timingSafeEquals(token, config.apiToken)) return true;
+  const expiresAt = activeDashboardTokens.get(token);
+  if (expiresAt && expiresAt > Date.now()) return true;
+  if (expiresAt) activeDashboardTokens.delete(token);
+  return false;
+}
+
+function timingSafeEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export function authMiddleware(req: Request, res: Response, next: NextFunction): void {
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Bearer ')) {
+    const token = authHeader.slice('Bearer '.length).trim();
+    if (verifyAuthToken(token)) {
+      next();
+      return;
+    }
+  } else if (authHeader.startsWith('Basic ')) {
+    const decoded = Buffer.from(authHeader.slice('Basic '.length), 'base64').toString('utf8');
+    const sep = decoded.indexOf(':');
+    if (sep > 0) {
+      const user = decoded.slice(0, sep);
+      const pass = decoded.slice(sep + 1);
+      if (
+        timingSafeEquals(user, config.dashboardAdminUser) &&
+        timingSafeEquals(pass, config.dashboardAdminPassword)
+      ) {
+        next();
+        return;
+      }
+    }
+  }
+  res.status(401).json({ error: 'Unauthorized' });
+}
+
+export function createApiRouter(engine: OrchestratorEngine): Router {
+  const router = Router();
+
+  // Express 4 does not auto-catch async route rejections; wrap router methods safely
+  const wrap =
+    (fn: (req: Request, res: Response, next: NextFunction) => Promise<void> | void) =>
+    (req: Request, res: Response, next: NextFunction) => {
+      Promise.resolve(fn(req, res, next)).catch(next);
+    };
+
+  const origGet = router.get.bind(router);
+  const origPost = router.post.bind(router);
+  const origPatch = router.patch.bind(router);
+  router.get = ((p: string, ...h: any[]) => origGet(p, ...h.map(wrap))) as typeof router.get;
+  router.post = ((p: string, ...h: any[]) => origPost(p, ...h.map(wrap))) as typeof router.post;
+  router.patch = ((p: string, ...h: any[]) => origPatch(p, ...h.map(wrap))) as typeof router.patch;
+
+  // --- Public health & login ---
+  router.get('/health', async (_req, res) => {
+    const dbOk = await checkDbHealth();
+    res.status(dbOk ? 200 : 503).json({
+      status: dbOk ? 'ok' : 'degraded',
+      db: dbOk,
+      activeProcesses: processRegistry.listActive().length,
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  router.post('/auth/login', (req, res) => {
+    const { username, password } = req.body || {};
+    if (
+      typeof username === 'string' &&
+      typeof password === 'string' &&
+      timingSafeEquals(username, config.dashboardAdminUser) &&
+      timingSafeEquals(password, config.dashboardAdminPassword)
+    ) {
+      const token = crypto.randomBytes(32).toString('hex');
+      activeDashboardTokens.set(token, Date.now() + 24 * 60 * 60 * 1000);
+      res.json({ token, username });
+      return;
+    }
+    res.status(401).json({ error: 'Invalid credentials' });
+  });
+
+  // All routes below require authentication
+  router.use(authMiddleware);
+
+  // --- System & Agents ---
+  router.get('/system/agents', async (_req, res) => {
+    const health = await engine.checkAgentsHealth();
+    res.json({
+      ...health,
+      allowedRepoRoots: config.allowedRepoRoots,
+      activeProcesses: processRegistry.listActive(),
+    });
+  });
+
+  router.post('/system/recover', async (_req, res) => {
+    const result = await engine.recoverInterruptedWork();
+    res.json(result);
+  });
+
+  // --- Projects ---
+  router.get('/projects', async (_req, res) => {
+    const result = await query(
+      `SELECT p.*,
+        (SELECT COUNT(*)::int FROM tasks t WHERE t.project_id = p.id) AS total_tasks,
+        (SELECT COUNT(*)::int FROM tasks t WHERE t.project_id = p.id AND t.status = 'COMPLETED') AS completed_tasks,
+        (SELECT COUNT(*)::int FROM tasks t WHERE t.project_id = p.id AND t.status IN ('IMPLEMENTING','VERIFYING','REVIEWING','FIXING','UPDATING_DOCUMENTATION','COMMITTING','PUSHING')) AS active_tasks,
+        (SELECT COUNT(*)::int FROM human_approvals a WHERE a.project_id = p.id AND a.status = 'pending') AS pending_approvals
+       FROM projects p
+       ORDER BY p.created_at DESC`,
+    );
+    res.json({ projects: result.rows });
+  });
+
+  router.post('/projects', async (req, res) => {
+    const parsed = CreateProjectSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Validation failed', details: parsed.error.flatten() });
+      return;
+    }
+    const input = parsed.data;
+    let safeRepoPath: string;
+    try {
+      safeRepoPath = assertAllowedRepoPath(input.repoPath);
+    } catch (err) {
+      res.status(403).json({ error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+
+    if (input.initializeGitIfMissing) {
+      await gitService.initializeRepo(safeRepoPath, input.defaultBranch);
+    } else {
+      try {
+        await fs.access(safeRepoPath);
+      } catch {
+        res.status(400).json({ error: `Repository path does not exist: ${safeRepoPath}` });
+        return;
+      }
+      if (!(await gitService.isGitRepo(safeRepoPath))) {
+        res.status(400).json({
+          error: `Path "${safeRepoPath}" is not a Git repository. Pass initializeGitIfMissing: true to initialize.`,
+        });
+        return;
+      }
+    }
+
+    const slug = input.slug || `${slugify(input.name)}-${crypto.randomBytes(2).toString('hex')}`;
+    const worktreeRoot = path.join(config.worktreeBaseDir, slug);
+
+    const ins = await query(
+      `INSERT INTO projects (
+        name, slug, description, repo_path, worktree_root, dev_branch, default_branch,
+        claude_model, codex_model, max_concurrent_workers, max_review_attempts,
+        verification_commands, allowed_command_prefixes, git_policy, docs_paths
+      ) VALUES (
+        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,
+        COALESCE($13::jsonb, '["npm ","pnpm ","yarn ","node ","npx ","dotnet ","pytest","python3 ","go test","cargo ","make "]'::jsonb),
+        COALESCE($14::jsonb, '{"autoCommit":true,"autoPush":true,"featureBranchPrefix":"task/","commitConvention":"conventional","mergeStrategy":"no-ff","allowMainPush":false,"requireHumanApprovalForMerge":false}'::jsonb),
+        COALESCE($15::jsonb, '["docs/","CLAUDE.md","AGENTS.md","README.md"]'::jsonb)
+      ) RETURNING *`,
+      [
+        input.name,
+        slug,
+        input.description,
+        safeRepoPath,
+        worktreeRoot,
+        input.devBranch,
+        input.defaultBranch,
+        input.claudeModel ?? null,
+        input.codexModel ?? null,
+        input.maxConcurrentWorkers,
+        input.maxReviewAttempts,
+        JSON.stringify(input.verificationCommands),
+        input.allowedCommandPrefixes ? JSON.stringify(input.allowedCommandPrefixes) : null,
+        input.gitPolicy ? JSON.stringify(input.gitPolicy) : null,
+        input.docsPaths ? JSON.stringify(input.docsPaths) : null,
+      ],
+    );
+
+    res.status(201).json({ project: ins.rows[0] });
+  });
+
+  router.get('/projects/:id', async (req, res) => {
+    const project = await engine.getProject(req.params.id);
+    if (!project) {
+      res.status(404).json({ error: 'Project not found' });
+      return;
+    }
+    const [tasks, sessions, approvals, refinementMessages, worktrees] = await Promise.all([
+      query(`SELECT * FROM tasks WHERE project_id = $1 ORDER BY priority ASC, created_at ASC`, [
+        project.id,
+      ]),
+      query(`SELECT * FROM agent_sessions WHERE project_id = $1 ORDER BY updated_at DESC`, [
+        project.id,
+      ]),
+      query(`SELECT * FROM human_approvals WHERE project_id = $1 ORDER BY created_at DESC`, [
+        project.id,
+      ]),
+      query(`SELECT * FROM refinement_messages WHERE project_id = $1 ORDER BY created_at ASC`, [
+        project.id,
+      ]),
+      gitService.listWorktrees(project.repo_path).catch(() => []),
+    ]);
+
+    res.json({
+      project,
+      tasks: tasks.rows,
+      sessions: sessions.rows,
+      approvals: approvals.rows,
+      refinementMessages: refinementMessages.rows,
+      worktrees,
+    });
+  });
+
+  router.patch('/projects/:id', async (req, res) => {
+    const parsed = UpdateProjectSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Validation failed', details: parsed.error.flatten() });
+      return;
+    }
+    const d = parsed.data;
+    const result = await query(
+      `UPDATE projects SET
+        name = COALESCE($1, name),
+        description = COALESCE($2, description),
+        dev_branch = COALESCE($3, dev_branch),
+        claude_model = COALESCE($4, claude_model),
+        codex_model = COALESCE($5, codex_model),
+        max_concurrent_workers = COALESCE($6, max_concurrent_workers),
+        max_review_attempts = COALESCE($7, max_review_attempts),
+        verification_commands = COALESCE($8::jsonb, verification_commands),
+        allowed_command_prefixes = COALESCE($9::jsonb, allowed_command_prefixes),
+        git_policy = COALESCE($10::jsonb, git_policy),
+        docs_paths = COALESCE($11::jsonb, docs_paths),
+        updated_at = NOW()
+       WHERE id = $12 RETURNING *`,
+      [
+        d.name ?? null,
+        d.description ?? null,
+        d.devBranch ?? null,
+        d.claudeModel ?? null,
+        d.codexModel ?? null,
+        d.maxConcurrentWorkers ?? null,
+        d.maxReviewAttempts ?? null,
+        d.verificationCommands ? JSON.stringify(d.verificationCommands) : null,
+        d.allowedCommandPrefixes ? JSON.stringify(d.allowedCommandPrefixes) : null,
+        d.gitPolicy ? JSON.stringify(d.gitPolicy) : null,
+        d.docsPaths ? JSON.stringify(d.docsPaths) : null,
+        req.params.id,
+      ],
+    );
+    if (result.rowCount === 0) {
+      res.status(404).json({ error: 'Project not found' });
+      return;
+    }
+    res.json({ project: result.rows[0] });
+  });
+
+  // --- Interactive Refinement & Planning ---
+  router.post('/projects/:id/refinement/message', async (req, res) => {
+    const { message, allowDocEdits } = req.body || {};
+    if (typeof message !== 'string' || !message.trim()) {
+      res.status(400).json({ error: 'message is required' });
+      return;
+    }
+    const result = await engine.sendRefinementMessage(
+      req.params.id,
+      message.trim(),
+      allowDocEdits !== false,
+    );
+    res.json(result);
+  });
+
+  router.post('/projects/:id/plan/generate', async (req, res) => {
+    const { additionalInstructions } = req.body || {};
+    const result = await engine.completeRefinementAndGeneratePlan(
+      req.params.id,
+      typeof additionalInstructions === 'string' ? additionalInstructions : undefined,
+    );
+    res.json(result);
+  });
+
+  router.post('/projects/:id/plan/approve', async (req, res) => {
+    const startImmediately = req.body?.startImmediately !== false;
+    await engine.approvePlanAndStart(req.params.id, startImmediately);
+    res.json({ status: startImmediately ? 'ACTIVE' : 'PAUSED' });
+  });
+
+  // --- Project Execution Controls ---
+  router.post('/projects/:id/start', async (req, res) => {
+    await engine.resumeProject(req.params.id);
+    res.json({ status: 'ACTIVE' });
+  });
+
+  router.post('/projects/:id/pause', async (req, res) => {
+    await engine.pauseProject(req.params.id);
+    res.json({ status: 'PAUSED' });
+  });
+
+  router.post('/projects/:id/resume', async (req, res) => {
+    await engine.resumeProject(req.params.id);
+    res.json({ status: 'ACTIVE' });
+  });
+
+  // --- Tasks ---
+  router.post('/projects/:id/tasks', async (req, res) => {
+    const parsed = TaskDefinitionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid task payload', details: parsed.error.flatten() });
+      return;
+    }
+    const project = await engine.getProject(req.params.id);
+    if (!project) {
+      res.status(404).json({ error: 'Project not found' });
+      return;
+    }
+    const inserted = await engine.insertPlannedTasks(project.id, project.current_milestone, [
+      parsed.data,
+    ]);
+    // If project is already active/paused past planning, make task ready immediately
+    if (project.status === 'ACTIVE' || project.status === 'PAUSED') {
+      await query(`UPDATE tasks SET status = 'TASK_READY' WHERE id = $1`, [inserted[0].id]);
+      inserted[0].status = 'TASK_READY';
+    }
+    res.status(201).json({ task: inserted[0] });
+  });
+
+  router.get('/tasks/:id', async (req, res) => {
+    const task = await engine.getTask(req.params.id);
+    if (!task) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+    const [executions, reviews, transitions, sessions, approvals] = await Promise.all([
+      query(`SELECT * FROM agent_executions WHERE task_id = $1 ORDER BY started_at DESC`, [
+        task.id,
+      ]),
+      query(`SELECT * FROM task_reviews WHERE task_id = $1 ORDER BY attempt_number DESC`, [
+        task.id,
+      ]),
+      query(`SELECT * FROM task_state_transitions WHERE task_id = $1 ORDER BY created_at DESC`, [
+        task.id,
+      ]),
+      query(`SELECT * FROM agent_sessions WHERE task_id = $1 ORDER BY created_at DESC`, [
+        task.id,
+      ]),
+      query(`SELECT * FROM human_approvals WHERE task_id = $1 ORDER BY created_at DESC`, [
+        task.id,
+      ]),
+    ]);
+    res.json({
+      task,
+      executions: executions.rows,
+      reviews: reviews.rows,
+      transitions: transitions.rows,
+      sessions: sessions.rows,
+      approvals: approvals.rows,
+    });
+  });
+
+  router.patch('/tasks/:id', async (req, res) => {
+    const task = await engine.getTask(req.params.id);
+    if (!task) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+    if (!['PLANNING', 'TASK_READY', 'AWAITING_HUMAN', 'FAILED'].includes(task.status)) {
+      res.status(409).json({ error: `Cannot modify task while in status ${task.status}` });
+      return;
+    }
+    const parsed = UpdateTaskSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Validation failed', details: parsed.error.flatten() });
+      return;
+    }
+    const d = parsed.data;
+    const upd = await query(
+      `UPDATE tasks SET
+        title = COALESCE($1, title),
+        description = COALESCE($2, description),
+        implementation_prompt = COALESCE($3, implementation_prompt),
+        dependencies = COALESCE($4::jsonb, dependencies),
+        parallelizable = COALESCE($5, parallelizable),
+        priority = COALESCE($6, priority),
+        allowed_files = COALESCE($7::jsonb, allowed_files),
+        acceptance_criteria = COALESCE($8::jsonb, acceptance_criteria),
+        verification_commands = COALESCE($9::jsonb, verification_commands),
+        requires_human_approval = COALESCE($10, requires_human_approval),
+        max_review_attempts = COALESCE($11, max_review_attempts),
+        updated_at = NOW()
+       WHERE id = $12 RETURNING *`,
+      [
+        d.title ?? null,
+        d.description ?? null,
+        d.implementationPrompt ?? null,
+        d.dependencies ? JSON.stringify(d.dependencies) : null,
+        d.parallelizable ?? null,
+        d.priority ?? null,
+        d.allowedFiles ? JSON.stringify(d.allowedFiles) : null,
+        d.acceptanceCriteria ? JSON.stringify(d.acceptanceCriteria) : null,
+        d.verificationCommands ? JSON.stringify(d.verificationCommands) : null,
+        d.requiresHumanApproval ?? null,
+        d.maxReviewAttempts ?? null,
+        req.params.id,
+      ],
+    );
+    res.json({ task: upd.rows[0] });
+  });
+
+  router.post('/tasks/:id/cancel', async (req, res) => {
+    const out = await engine.cancelTask(req.params.id);
+    res.json(out);
+  });
+
+  router.post('/tasks/:id/retry', async (req, res) => {
+    const resetSession = Boolean(req.body?.resetSession);
+    await engine.retryTask(req.params.id, resetSession);
+    res.json({ status: 'TASK_READY', resetSession });
+  });
+
+  router.post('/tasks/:id/skip', async (req, res) => {
+    if (req.body?.confirm !== true) {
+      res.status(400).json({ error: 'Explicit confirmation { "confirm": true } is required to skip a task' });
+      return;
+    }
+    await engine.skipTask(req.params.id, req.body?.reason || 'Skipped by user');
+    res.json({ status: 'SKIPPED' });
+  });
+
+  // --- Sessions ---
+  router.post('/sessions/:id/message', async (req, res) => {
+    const { message } = req.body || {};
+    if (typeof message !== 'string' || !message.trim()) {
+      res.status(400).json({ error: 'message is required' });
+      return;
+    }
+    const result = await engine.sendManualSessionMessage(req.params.id, message.trim());
+    res.json({ result });
+  });
+
+  // --- Human Approvals ---
+  router.get('/approvals', async (_req, res) => {
+    const result = await query(
+      `SELECT a.*, p.name AS project_name, t.task_key, t.title AS task_title
+       FROM human_approvals a
+       JOIN projects p ON p.id = a.project_id
+       LEFT JOIN tasks t ON t.id = a.task_id
+       ORDER BY (a.status = 'pending') DESC, a.created_at DESC
+       LIMIT 100`,
+    );
+    res.json({ approvals: result.rows });
+  });
+
+  router.post('/approvals/:id/resolve', async (req, res) => {
+    const { decision, note } = req.body || {};
+    if (decision !== 'approved' && decision !== 'rejected') {
+      res.status(400).json({ error: 'decision must be "approved" or "rejected"' });
+      return;
+    }
+    await engine.resolveApproval(req.params.id, decision, typeof note === 'string' ? note : undefined);
+    res.json({ status: decision });
+  });
+
+  // --- Notifications ---
+  router.get('/notifications', async (_req, res) => {
+    const result = await query(
+      `SELECT * FROM notifications ORDER BY created_at DESC LIMIT 100`,
+    );
+    res.json({ notifications: result.rows });
+  });
+
+  router.post('/notifications/:id/read', async (req, res) => {
+    await query(`UPDATE notifications SET read_at = NOW() WHERE id = $1`, [req.params.id]);
+    res.json({ ok: true });
+  });
+
+  return router;
+}

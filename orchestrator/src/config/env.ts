@@ -1,0 +1,101 @@
+import dotenv from 'dotenv';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+// Load root .env if present
+dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
+dotenv.config();
+
+function parseIntEnv(key: string, fallback: number): number {
+  const raw = process.env[key];
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function parseBoolEnv(key: string, fallback: boolean): boolean {
+  const raw = process.env[key];
+  if (raw === undefined || raw === '') return fallback;
+  return raw.toLowerCase() === 'true' || raw === '1';
+}
+
+export interface AppConfig {
+  port: number;
+  host: string;
+  databaseUrl: string;
+  apiToken: string;
+  dashboardAdminUser: string;
+  dashboardAdminPassword: string;
+  claudeCliPath: string;
+  codexCliPath: string;
+  defaultClaudeModel: string;
+  defaultCodexModel: string;
+  useAnthropicApiKey: boolean;
+  anthropicApiKey: string;
+  useOpenAiApiKey: boolean;
+  openAiApiKey: string;
+  allowedRepoRoots: string[];
+  worktreeBaseDir: string;
+  logDir: string;
+  agentTimeoutMs: number;
+  verificationTimeoutMs: number;
+  workerLeaseTtlMs: number;
+  schedulerPollIntervalMs: number;
+  defaultMaxConcurrentWorkers: number;
+  defaultMaxReviewAttempts: number;
+  n8nEnabled: boolean;
+  n8nWebhookBaseUrl: string;
+  telegramEnabled: boolean;
+  telegramBotToken: string;
+  telegramChatId: string;
+  nodeEnv: string;
+}
+
+export function loadConfig(): AppConfig {
+  const allowedRootsRaw =
+    process.env.ALLOWED_REPO_ROOTS || '/home/alireza/MyProject:/tmp/beethoven-tests';
+
+  return {
+    port: parseIntEnv('ORCHESTRATOR_PORT', 4100),
+    host: process.env.ORCHESTRATOR_HOST || '0.0.0.0',
+    databaseUrl:
+      process.env.DATABASE_URL ||
+      'postgresql://beethoven:beethoven_dev_password@127.0.0.1:5433/beethoven',
+    apiToken: process.env.ORCHESTRATOR_API_TOKEN || 'dev_token',
+    dashboardAdminUser: process.env.DASHBOARD_ADMIN_USER || 'admin',
+    dashboardAdminPassword: process.env.DASHBOARD_ADMIN_PASSWORD || 'admin',
+    claudeCliPath:
+      process.env.CLAUDE_CLI_PATH ||
+      '/home/alireza/.config/Claude/claude-code/2.1.330/d53a3f9aab93/claude',
+    codexCliPath: process.env.CODEX_CLI_PATH || '/usr/lib/chatgpt/resources/codex',
+    defaultClaudeModel: process.env.DEFAULT_CLAUDE_MODEL || '',
+    defaultCodexModel: process.env.DEFAULT_CODEX_MODEL || '',
+    useAnthropicApiKey: parseBoolEnv('USE_ANTHROPIC_API_KEY', false),
+    anthropicApiKey: process.env.ANTHROPIC_API_KEY || '',
+    useOpenAiApiKey: parseBoolEnv('USE_OPENAI_API_KEY', false),
+    openAiApiKey: process.env.OPENAI_API_KEY || '',
+    allowedRepoRoots: allowedRootsRaw
+      .split(':')
+      .map((s) => path.resolve(s.trim()))
+      .filter(Boolean),
+    worktreeBaseDir: path.resolve(
+      process.env.WORKTREE_BASE_DIR || path.resolve(__dirname, '../../../data/worktrees'),
+    ),
+    logDir: path.resolve(process.env.LOG_DIR || path.resolve(__dirname, '../../../logs')),
+    agentTimeoutMs: parseIntEnv('AGENT_TIMEOUT_MS', 900_000),
+    verificationTimeoutMs: parseIntEnv('VERIFICATION_TIMEOUT_MS', 300_000),
+    workerLeaseTtlMs: parseIntEnv('WORKER_LEASE_TTL_MS', 120_000),
+    schedulerPollIntervalMs: parseIntEnv('SCHEDULER_POLL_INTERVAL_MS', 3_000),
+    defaultMaxConcurrentWorkers: parseIntEnv('DEFAULT_MAX_CONCURRENT_WORKERS', 2),
+    defaultMaxReviewAttempts: parseIntEnv('DEFAULT_MAX_REVIEW_ATTEMPTS', 5),
+    n8nEnabled: parseBoolEnv('N8N_ENABLED', false),
+    n8nWebhookBaseUrl: process.env.N8N_WEBHOOK_BASE_URL || 'http://127.0.0.1:5678',
+    telegramEnabled: parseBoolEnv('TELEGRAM_ENABLED', false),
+    telegramBotToken: process.env.TELEGRAM_BOT_TOKEN || '',
+    telegramChatId: process.env.TELEGRAM_CHAT_ID || '',
+    nodeEnv: process.env.NODE_ENV || 'production',
+  };
+}
+
+export const config = loadConfig();

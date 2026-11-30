@@ -1,0 +1,49 @@
+import cors from 'cors';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import helmet from 'helmet';
+import http from 'node:http';
+import { WebSocketServer } from 'ws';
+import { createApiRouter, verifyAuthToken } from './routes/api.js';
+import { eventBus, logger, type LiveEvent } from './services/logger.js';
+import type { OrchestratorEngine } from './workflows/orchestratorEngine.js';
+
+export function createApp(engine: OrchestratorEngine) {
+  const app = express();
+
+  app.use(helmet({ contentSecurityPolicy: false }));
+  app.use(cors());
+  app.use(express.json({ limit: '5mb' }));
+
+  app.use('/api', createApiRouter(engine));
+
+  // Global error handler
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    logger.error({ err }, 'Unhandled API error');
+    const message = err instanceof Error ? err.message : 'Internal server error';
+    res.status(500).json({ error: message });
+  });
+
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ server, path: '/ws' });
+
+  wss.on('connection', (ws, req) => {
+    const url = new URL(req.url || '/', 'http://localhost');
+    const token = url.searchParams.get('token') || undefined;
+    if (!verifyAuthToken(token)) {
+      ws.close(4001, 'Unauthorized');
+      return;
+    }
+
+    const onEvent = (evt: LiveEvent) => {
+      if (ws.readyState === ws.OPEN) {
+        ws.send(JSON.stringify(evt));
+      }
+    };
+    eventBus.on('event', onEvent);
+    ws.on('close', () => {
+      eventBus.off('event', onEvent);
+    });
+  });
+
+  return { app, server, wss };
+}

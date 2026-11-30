@@ -1,0 +1,1790 @@
+import crypto from 'node:crypto';
+import { ClaudeCliAdapter } from '../adapters/claudeAdapter.js';
+import { CodexCliAdapter } from '../adapters/codexAdapter.js';
+import type {
+  AgentExecutionResult,
+  IClaudeAdapter,
+  ICodexAdapter,
+} from '../adapters/types.js';
+import { config } from '../config/env.js';
+import { query, withTransaction } from '../db/pool.js';
+import { gitService } from '../git/gitService.js';
+import { notificationService } from '../notifications/notificationService.js';
+import {
+  DOCS_UPDATE_JSON_SCHEMA,
+  DocsUpdateOutputSchema,
+  type GitPolicy,
+  GitPolicySchema,
+  PLAN_JSON_SCHEMA,
+  PlanOutputSchema,
+  REVIEW_JSON_SCHEMA,
+  ReviewOutputSchema,
+  type TaskDefinition,
+} from '../schemas/contracts.js';
+import { eventBus, logger } from '../services/logger.js';
+import { processRegistry } from '../services/processRegistry.js';
+import {
+  CLAUDE_ARCHITECT_SYSTEM_PROMPT,
+  buildClaudeDocsUpdatePrompt,
+  buildClaudeReviewPrompt,
+  buildCodexFixPrompt,
+  buildCodexImplementationPrompt,
+  buildPlanningPrompt,
+  buildRefinementPrompt,
+} from '../services/prompts.js';
+import {
+  detectSensitiveChanges,
+  validateAllowedFilesScope,
+  validateVerificationCommand,
+} from '../services/security.js';
+import { runVerificationCommands } from '../services/verifier.js';
+import { detectDependencyCycle, selectEligibleTasks } from './scheduler.js';
+
+export interface ProjectRow {
+  id: string;
+  name: string;
+  slug: string;
+  description: string;
+  repo_path: string;
+  worktree_root: string;
+  dev_branch: string;
+  default_branch: string;
+  status: string;
+  current_milestone: string;
+  claude_model: string | null;
+  codex_model: string | null;
+  max_concurrent_workers: number;
+  max_review_attempts: number;
+  verification_commands: string[];
+  allowed_command_prefixes: string[];
+  git_policy: GitPolicy;
+  docs_paths: string[];
+}
+
+export interface TaskRow {
+  id: string;
+  project_id: string;
+  task_key: string;
+  milestone: string;
+  title: string;
+  description: string;
+  implementation_prompt: string;
+  dependencies: string[];
+  parallelizable: boolean;
+  priority: number;
+  estimated_complexity: string;
+  allowed_files: string[];
+  acceptance_criteria: string[];
+  verification_commands: string[];
+  requires_human_approval: boolean;
+  status: string;
+  review_attempts: number;
+  max_review_attempts: number | null;
+  codex_session_id: string | null;
+  claude_review_session_id: string | null;
+  worktree_path: string | null;
+  branch_name: string | null;
+  commit_hash: string | null;
+  lease_owner: string | null;
+  lease_expires_at: string | null;
+  last_error: string | null;
+  created_at: string;
+}
+
+export class OrchestratorEngine {
+  private readonly claude: IClaudeAdapter;
+  private readonly codex: ICodexAdapter;
+  private readonly instanceId: string;
+  private pollTimer: NodeJS.Timeout | null = null;
+  private ticking = false;
+  private readonly runningTasks = new Set<string>();
+
+  constructor(deps?: { claude?: IClaudeAdapter; codex?: ICodexAdapter }) {
+    this.claude = deps?.claude ?? new ClaudeCliAdapter();
+    this.codex = deps?.codex ?? new CodexCliAdapter();
+    this.instanceId = `orch-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+  }
+
+  async checkAgentsHealth() {
+    const [claude, codex] = await Promise.all([
+      this.claude.checkAuthStatus(),
+      this.codex.checkAuthStatus(),
+    ]);
+    return { claude, codex };
+  }
+
+  async start(): Promise<void> {
+    await this.recoverInterruptedWork();
+    if (this.pollTimer) return;
+    this.pollTimer = setInterval(() => {
+      this.tick().catch((err) => logger.error({ err }, 'Scheduler tick failed'));
+    }, config.schedulerPollIntervalMs);
+    this.pollTimer.unref();
+    logger.info({ instanceId: this.instanceId }, 'Orchestrator scheduler started');
+  }
+
+  stop(): void {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
+  /**
+   * Crash / Restart Recovery:
+   * Resets expired leases, marks orphaned 'running' executions as failed,
+   * and returns interrupted active tasks to TASK_READY while preserving
+   * Codex session IDs and Git worktrees.
+   */
+  async recoverInterruptedWork(): Promise<{ recoveredTasks: number; staleExecutions: number }> {
+    const execRes = await query<{ id: string; pid: number | null }>(
+      `SELECT id, pid FROM agent_executions WHERE status = 'running'`,
+    );
+    let staleExecutions = 0;
+    for (const row of execRes.rows) {
+      let alive = false;
+      if (row.pid) {
+        try {
+          process.kill(row.pid, 0);
+          alive = true;
+        } catch {
+          alive = false;
+        }
+      }
+      if (!alive) {
+        await query(
+          `UPDATE agent_executions
+           SET status = 'failed', error_message = 'Recovered after process restart (orphaned execution)', finished_at = NOW()
+           WHERE id = $1`,
+          [row.id],
+        );
+        staleExecutions++;
+      }
+    }
+
+    const activeRes = await query<TaskRow>(
+      `SELECT * FROM tasks
+       WHERE status IN ('IMPLEMENTING', 'VERIFYING', 'REVIEWING', 'FIXING', 'UPDATING_DOCUMENTATION', 'COMMITTING', 'PUSHING')
+         AND (lease_expires_at IS NULL OR lease_expires_at < NOW() OR lease_owner <> $1)`,
+      [this.instanceId],
+    );
+
+    let recoveredTasks = 0;
+    for (const task of activeRes.rows) {
+      if (this.runningTasks.has(task.id)) continue;
+      // Preserve codex_session_id and worktree_path so resumption picks up seamlessly
+      await this.transitionTask(
+        task.project_id,
+        task.id,
+        task.status,
+        'TASK_READY',
+        'Recovered interrupted task after restart; preserved worktree and session context',
+        'recovery',
+      );
+      await query(
+        `UPDATE tasks SET lease_owner = NULL, lease_expires_at = NULL, updated_at = NOW() WHERE id = $1`,
+        [task.id],
+      );
+      recoveredTasks++;
+    }
+
+    if (recoveredTasks > 0 || staleExecutions > 0) {
+      logger.warn({ recoveredTasks, staleExecutions }, 'Startup recovery completed');
+    }
+    return { recoveredTasks, staleExecutions };
+  }
+
+  async transitionTask(
+    projectId: string,
+    taskId: string,
+    fromState: string | null,
+    toState: string,
+    reason: string,
+    actor = 'orchestrator',
+    metadata: Record<string, unknown> = {},
+  ): Promise<void> {
+    await withTransaction(async (client) => {
+      await client.query(
+        `UPDATE tasks SET status = $1, updated_at = NOW() WHERE id = $2`,
+        [toState, taskId],
+      );
+      await client.query(
+        `INSERT INTO task_state_transitions (project_id, task_id, from_state, to_state, reason, actor, metadata)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+        [projectId, taskId, fromState, toState, reason, actor, JSON.stringify(metadata)],
+      );
+    });
+
+    eventBus.emitEvent({
+      type: 'task.state',
+      projectId,
+      taskId,
+      payload: { fromState, toState, reason, actor, metadata },
+    });
+  }
+
+  async createApprovalGate(params: {
+    projectId: string;
+    taskId?: string | null;
+    gateType:
+      | 'plan_approval'
+      | 'task_approval'
+      | 'security_gate'
+      | 'human_intervention'
+      | 'merge_conflict'
+      | 'rate_limit'
+      | 'auth_expired';
+    title: string;
+    description: string;
+    payload?: Record<string, unknown>;
+  }): Promise<string> {
+    const res = await query<{ id: string }>(
+      `INSERT INTO human_approvals (project_id, task_id, gate_type, title, description, payload)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+       RETURNING id`,
+      [
+        params.projectId,
+        params.taskId ?? null,
+        params.gateType,
+        params.title,
+        params.description,
+        JSON.stringify(params.payload ?? {}),
+      ],
+    );
+    const id = res.rows[0].id;
+    eventBus.emitEvent({
+      type: 'approval.created',
+      projectId: params.projectId,
+      taskId: params.taskId ?? undefined,
+      payload: { id, gateType: params.gateType, title: params.title },
+    });
+    await notificationService.notify({
+      projectId: params.projectId,
+      taskId: params.taskId ?? null,
+      eventType: params.gateType,
+      severity:
+        params.gateType === 'rate_limit' || params.gateType === 'auth_expired'
+          ? 'critical'
+          : 'warning',
+      title: params.title,
+      message: params.description,
+      metadata: { approvalId: id, ...(params.payload ?? {}) },
+    });
+    return id;
+  }
+
+  // -------------------------------------------------------------------------
+  // Interactive Refinement & Planning
+  // -------------------------------------------------------------------------
+
+  async sendRefinementMessage(projectId: string, userMessage: string, allowDocEdits = true) {
+    const project = await this.getProject(projectId);
+    if (!project) throw new Error('Project not found');
+
+    // Find or create refinement session for this project
+    let session = await this.getLatestSession(projectId, null, 'claude', 'refinement');
+    const isNewSession = !session;
+    const requestedSessionId = session?.external_session_id || crypto.randomUUID();
+
+    if (!session) {
+      const ins = await query<{ id: string }>(
+        `INSERT INTO agent_sessions (project_id, agent_type, role, external_session_id, working_dir, status)
+         VALUES ($1, 'claude', 'refinement', $2, $3, 'active') RETURNING id`,
+        [projectId, requestedSessionId, project.repo_path],
+      );
+      session = {
+        id: ins.rows[0].id,
+        external_session_id: requestedSessionId,
+      };
+    }
+
+    await query(
+      `INSERT INTO refinement_messages (project_id, session_id, role, content)
+       VALUES ($1, $2, 'user', $3)`,
+      [projectId, session.id, userMessage],
+    );
+
+    const prompt = buildRefinementPrompt({
+      projectName: project.name,
+      userMessage,
+      docsPaths: project.docs_paths,
+    });
+
+    const result = await this.runTrackedAgent({
+      projectId,
+      taskId: null,
+      sessionId: session.id,
+      agentType: 'claude',
+      phase: 'refinement',
+      workingDir: project.repo_path,
+      prompt,
+      model: project.claude_model,
+      systemPrompt: CLAUDE_ARCHITECT_SYSTEM_PROMPT,
+      externalSessionId: isNewSession ? requestedSessionId : undefined,
+      resumeExternalSessionId: isNewSession ? undefined : session.external_session_id || undefined,
+      readOnly: !allowDocEdits,
+      allowedTools: allowDocEdits ? ['Read', 'Glob', 'Grep', 'Edit', 'Write'] : undefined,
+    });
+
+    if (result.status !== 'succeeded') {
+      await this.handleAgentInfrastructureFailure(projectId, null, 'claude', result);
+      throw new Error(result.errorMessage || `Claude refinement failed (${result.status})`);
+    }
+
+    await query(
+      `INSERT INTO refinement_messages (project_id, session_id, role, content)
+       VALUES ($1, $2, 'assistant', $3)`,
+      [projectId, session.id, result.textOutput],
+    );
+
+    return {
+      sessionId: session.id,
+      externalSessionId: result.sessionId || session.external_session_id,
+      reply: result.textOutput,
+      durationMs: result.durationMs,
+    };
+  }
+
+  async completeRefinementAndGeneratePlan(
+    projectId: string,
+    additionalInstructions?: string,
+  ) {
+    const project = await this.getProject(projectId);
+    if (!project) throw new Error('Project not found');
+
+    await query(
+      `UPDATE projects SET status = 'PLANNING', refinement_completed_at = NOW(), updated_at = NOW() WHERE id = $1`,
+      [projectId],
+    );
+
+    const existingTasks = await query<{ task_key: string }>(
+      `SELECT task_key FROM tasks WHERE project_id = $1`,
+      [projectId],
+    );
+
+    const planningSessionId = crypto.randomUUID();
+    const sessIns = await query<{ id: string }>(
+      `INSERT INTO agent_sessions (project_id, agent_type, role, external_session_id, working_dir, status)
+       VALUES ($1, 'claude', 'planning', $2, $3, 'active') RETURNING id`,
+      [projectId, planningSessionId, project.repo_path],
+    );
+    const dbSessionId = sessIns.rows[0].id;
+
+    const prompt = buildPlanningPrompt({
+      projectName: project.name,
+      milestone: project.current_milestone,
+      docsPaths: project.docs_paths,
+      existingTaskKeys: existingTasks.rows.map((r) => r.task_key),
+      additionalInstructions,
+    });
+
+    const result = await this.runTrackedAgent({
+      projectId,
+      taskId: null,
+      sessionId: dbSessionId,
+      agentType: 'claude',
+      phase: 'planning',
+      workingDir: project.repo_path,
+      prompt,
+      model: project.claude_model,
+      systemPrompt: CLAUDE_ARCHITECT_SYSTEM_PROMPT,
+      externalSessionId: planningSessionId,
+      jsonSchema: PLAN_JSON_SCHEMA,
+      readOnly: true,
+    });
+
+    if (result.status !== 'succeeded') {
+      await query(`UPDATE projects SET status = 'REFINEMENT', updated_at = NOW() WHERE id = $1`, [
+        projectId,
+      ]);
+      await this.handleAgentInfrastructureFailure(projectId, null, 'claude', result);
+      throw new Error(result.errorMessage || `Planning failed (${result.status})`);
+    }
+
+    const parsed = PlanOutputSchema.safeParse(result.structuredOutput);
+    if (!parsed.success) {
+      await query(`UPDATE projects SET status = 'REFINEMENT', updated_at = NOW() WHERE id = $1`, [
+        projectId,
+      ]);
+      throw new Error(`Invalid structured plan output from Claude: ${parsed.error.message}`);
+    }
+
+    const plan = parsed.data;
+    const cycle = detectDependencyCycle(plan.tasks);
+    if (cycle) {
+      await query(`UPDATE projects SET status = 'REFINEMENT', updated_at = NOW() WHERE id = $1`, [
+        projectId,
+      ]);
+      throw new Error(`Circular dependency detected in generated plan: ${cycle.join(' -> ')}`);
+    }
+
+    // Validate verification commands against project security policy
+    for (const task of plan.tasks) {
+      for (const cmd of task.verificationCommands) {
+        const check = validateVerificationCommand(cmd, project.allowed_command_prefixes);
+        if (!check.valid) {
+          throw new Error(`Task ${task.taskId} has disallowed verification command: ${check.reason}`);
+        }
+      }
+    }
+
+    const insertedTasks = await this.insertPlannedTasks(projectId, plan.milestone, plan.tasks);
+
+    await query(
+      `UPDATE projects SET status = 'AWAITING_PLAN_APPROVAL', current_milestone = $1, updated_at = NOW() WHERE id = $2`,
+      [plan.milestone, projectId],
+    );
+
+    await this.createApprovalGate({
+      projectId,
+      gateType: 'plan_approval',
+      title: `Approve implementation plan: ${plan.milestone}`,
+      description: `${plan.summary} (${insertedTasks.length} tasks generated)`,
+      payload: { milestone: plan.milestone, taskCount: insertedTasks.length },
+    });
+
+    return { plan, tasks: insertedTasks };
+  }
+
+  async insertPlannedTasks(
+    projectId: string,
+    milestone: string,
+    tasks: TaskDefinition[],
+  ): Promise<TaskRow[]> {
+    const inserted: TaskRow[] = [];
+    for (const t of tasks) {
+      const res = await query<TaskRow>(
+        `INSERT INTO tasks (
+          project_id, task_key, milestone, title, description, implementation_prompt,
+          dependencies, parallelizable, priority, estimated_complexity,
+          allowed_files, acceptance_criteria, verification_commands, requires_human_approval, status
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11::jsonb,$12::jsonb,$13::jsonb,$14,'PLANNING')
+        RETURNING *`,
+        [
+          projectId,
+          t.taskId,
+          milestone,
+          t.title,
+          t.description,
+          t.implementationPrompt,
+          JSON.stringify(t.dependencies),
+          t.parallelizable,
+          t.priority,
+          t.estimatedComplexity,
+          JSON.stringify(t.allowedFiles),
+          JSON.stringify(t.acceptanceCriteria),
+          JSON.stringify(t.verificationCommands),
+          t.requiresHumanApproval,
+        ],
+      );
+      inserted.push(res.rows[0]);
+    }
+    return inserted;
+  }
+
+  async approvePlanAndStart(projectId: string, startImmediately = true): Promise<void> {
+    const project = await this.getProject(projectId);
+    if (!project) throw new Error('Project not found');
+
+    await gitService.ensureDevBranch(project.repo_path, project.dev_branch);
+
+    await withTransaction(async (client) => {
+      await client.query(
+        `UPDATE human_approvals
+         SET status = 'approved', resolved_by = 'human', resolved_at = NOW()
+         WHERE project_id = $1 AND gate_type = 'plan_approval' AND status = 'pending'`,
+        [projectId],
+      );
+      await client.query(
+        `UPDATE tasks SET status = 'TASK_READY', updated_at = NOW()
+         WHERE project_id = $1 AND status = 'PLANNING'`,
+        [projectId],
+      );
+      await client.query(
+        `UPDATE projects
+         SET status = $1, plan_approved_at = NOW(), updated_at = NOW()
+         WHERE id = $2`,
+        [startImmediately ? 'ACTIVE' : 'PAUSED', projectId],
+      );
+    });
+
+    await notificationService.notify({
+      projectId,
+      eventType: 'project_started',
+      severity: 'info',
+      title: `Project "${project.name}" plan approved`,
+      message: startImmediately
+        ? 'Autonomous development started.'
+        : 'Plan approved. Start autonomous development when ready.',
+    });
+
+    eventBus.emitEvent({
+      type: 'project.updated',
+      projectId,
+      payload: { status: startImmediately ? 'ACTIVE' : 'PAUSED' },
+    });
+
+    if (startImmediately) {
+      this.tick().catch((err) => logger.error({ err }, 'Immediate tick failed'));
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Scheduler Tick & Parallel Execution
+  // -------------------------------------------------------------------------
+
+  async tick(): Promise<void> {
+    if (this.ticking) return;
+    this.ticking = true;
+    try {
+      const projectsRes = await query<ProjectRow>(
+        `SELECT * FROM projects WHERE status = 'ACTIVE'`,
+      );
+      for (const project of projectsRes.rows) {
+        await this.scheduleProject(project);
+      }
+    } finally {
+      this.ticking = false;
+    }
+  }
+
+  private async scheduleProject(project: ProjectRow): Promise<void> {
+    const tasksRes = await query<TaskRow>(
+      `SELECT * FROM tasks WHERE project_id = $1 ORDER BY priority ASC, created_at ASC`,
+      [project.id],
+    );
+    const allTasks = tasksRes.rows;
+
+    // Check if all tasks are done
+    if (
+      allTasks.length > 0 &&
+      allTasks.every((t) => ['COMPLETED', 'SKIPPED', 'CANCELLED'].includes(t.status))
+    ) {
+      await query(
+        `UPDATE projects SET status = 'COMPLETED', updated_at = NOW() WHERE id = $1`,
+        [project.id],
+      );
+      await notificationService.notify({
+        projectId: project.id,
+        eventType: 'project_completed',
+        severity: 'info',
+        title: `Project "${project.name}" completed`,
+        message: `All ${allTasks.length} tasks in milestone "${project.current_milestone}" are finished.`,
+      });
+      eventBus.emitEvent({
+        type: 'project.updated',
+        projectId: project.id,
+        payload: { status: 'COMPLETED' },
+      });
+      return;
+    }
+
+    const eligible = selectEligibleTasks(
+      allTasks.map((t) => ({
+        id: t.id,
+        taskKey: t.task_key,
+        status: t.status,
+        dependencies: Array.isArray(t.dependencies) ? t.dependencies : [],
+        parallelizable: t.parallelizable,
+        priority: t.priority,
+        allowedFiles: Array.isArray(t.allowed_files) ? t.allowed_files : [],
+        createdAt: new Date(t.created_at).toISOString(),
+      })),
+      project.max_concurrent_workers,
+    );
+
+    for (const candidate of eligible) {
+      if (this.runningTasks.has(candidate.id)) continue;
+      const acquired = await this.acquireTaskLease(candidate.id);
+      if (!acquired) continue;
+
+      this.runningTasks.add(candidate.id);
+      this.executeTaskLifecycle(project.id, candidate.id)
+        .catch((err) => {
+          logger.error({ err, projectId: project.id, taskId: candidate.id }, 'Task execution crashed');
+        })
+        .finally(() => {
+          this.runningTasks.delete(candidate.id);
+        });
+    }
+  }
+
+  private async acquireTaskLease(taskId: string): Promise<boolean> {
+    const res = await query<{ id: string }>(
+      `UPDATE tasks
+       SET lease_owner = $1,
+           lease_expires_at = NOW() + ($2 || ' milliseconds')::interval,
+           updated_at = NOW()
+       WHERE id = $3
+         AND status = 'TASK_READY'
+         AND (lease_owner IS NULL OR lease_expires_at < NOW())
+       RETURNING id`,
+      [this.instanceId, String(config.workerLeaseTtlMs), taskId],
+    );
+    return res.rowCount === 1;
+  }
+
+  private startLeaseHeartbeat(taskId: string): NodeJS.Timeout {
+    const intervalMs = Math.max(5_000, Math.floor(config.workerLeaseTtlMs / 3));
+    const timer = setInterval(() => {
+      query(
+        `UPDATE tasks
+         SET lease_expires_at = NOW() + ($1 || ' milliseconds')::interval
+         WHERE id = $2 AND lease_owner = $3`,
+        [String(config.workerLeaseTtlMs), taskId, this.instanceId],
+      ).catch((err) => logger.warn({ err, taskId }, 'Lease heartbeat update failed'));
+    }, intervalMs);
+    timer.unref();
+    return timer;
+  }
+
+  private async releaseTaskLease(taskId: string): Promise<void> {
+    await query(
+      `UPDATE tasks SET lease_owner = NULL, lease_expires_at = NULL WHERE id = $1 AND lease_owner = $2`,
+      [taskId, this.instanceId],
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Complete Single-Task Lifecycle (with Review/Fix Loop)
+  // -------------------------------------------------------------------------
+
+  async executeTaskLifecycle(projectId: string, taskId: string): Promise<void> {
+    const heartbeat = this.startLeaseHeartbeat(taskId);
+    try {
+      const project = await this.getProject(projectId);
+      let task = await this.getTask(taskId);
+      if (!project || !task) return;
+
+      // Human approval gate before starting sensitive tasks
+      if (task.requires_human_approval) {
+        const approved = await this.hasApprovedGate(projectId, taskId, 'task_approval');
+        if (!approved) {
+          await this.transitionTask(
+            projectId,
+            taskId,
+            task.status,
+            'AWAITING_HUMAN',
+            'Task requires human approval before execution',
+          );
+          await this.createApprovalGate({
+            projectId,
+            taskId,
+            gateType: 'task_approval',
+            title: `Approve task ${task.task_key}: ${task.title}`,
+            description: task.description,
+          });
+          return;
+        }
+      }
+
+      const gitPolicy = GitPolicySchema.parse(project.git_policy || {});
+      await gitService.ensureDevBranch(project.repo_path, project.dev_branch);
+
+      // 1. Create / Reuse isolated Git worktree
+      const { worktreePath, branchName } = await gitService.createTaskWorktree({
+        repoPath: project.repo_path,
+        worktreeRoot: project.worktree_root,
+        taskKey: task.task_key,
+        devBranch: project.dev_branch,
+        branchPrefix: gitPolicy.featureBranchPrefix,
+      });
+
+      await query(
+        `UPDATE tasks SET worktree_path = $1, branch_name = $2, started_at = COALESCE(started_at, NOW()), updated_at = NOW() WHERE id = $3`,
+        [worktreePath, branchName, taskId],
+      );
+
+      // 2. IMPLEMENTING (Codex)
+      await this.transitionTask(projectId, taskId, task.status, 'IMPLEMENTING', 'Assigned to Codex worker');
+
+      const implPrompt = buildCodexImplementationPrompt({
+        taskKey: task.task_key,
+        title: task.title,
+        description: task.description,
+        implementationPrompt: task.implementation_prompt,
+        acceptanceCriteria: task.acceptance_criteria,
+        allowedFiles: task.allowed_files,
+        verificationCommands:
+          task.verification_commands.length > 0
+            ? task.verification_commands
+            : project.verification_commands,
+      });
+
+      let codexSessionDbId: string | null = task.codex_session_id;
+      let codexExternalId: string | undefined;
+      if (codexSessionDbId) {
+        const sess = await query<{ external_session_id: string | null }>(
+          `SELECT external_session_id FROM agent_sessions WHERE id = $1`,
+          [codexSessionDbId],
+        );
+        codexExternalId = sess.rows[0]?.external_session_id || undefined;
+      } else {
+        const sessIns = await query<{ id: string }>(
+          `INSERT INTO agent_sessions (project_id, task_id, agent_type, role, working_dir, worktree_path, branch_name, status)
+           VALUES ($1, $2, 'codex', 'implementation', $3, $3, $4, 'active') RETURNING id`,
+          [projectId, taskId, worktreePath, branchName],
+        );
+        codexSessionDbId = sessIns.rows[0].id;
+        await query(`UPDATE tasks SET codex_session_id = $1 WHERE id = $2`, [
+          codexSessionDbId,
+          taskId,
+        ]);
+      }
+
+      const implResult = await this.runTrackedAgent({
+        projectId,
+        taskId,
+        sessionId: codexSessionDbId,
+        agentType: 'codex',
+        phase: 'implementing',
+        workingDir: worktreePath,
+        prompt: implPrompt,
+        model: project.codex_model,
+        resumeExternalSessionId: codexExternalId,
+      });
+
+      if (implResult.sessionId) {
+        codexExternalId = implResult.sessionId;
+        await query(
+          `UPDATE agent_sessions SET external_session_id = $1, last_used_at = NOW(), updated_at = NOW() WHERE id = $2`,
+          [codexExternalId, codexSessionDbId],
+        );
+      }
+
+      if (implResult.status !== 'succeeded') {
+        await this.handleTaskAgentFailure(projectId, taskId, 'IMPLEMENTING', 'codex', implResult);
+        return;
+      }
+
+      // 3. VERIFYING -> REVIEWING -> FIXING loop
+      const maxAttempts = task.max_review_attempts ?? project.max_review_attempts;
+      let approvedReviewSummary = '';
+      let lastChangedFiles: string[] = [];
+
+      while (true) {
+        task = (await this.getTask(taskId))!;
+        if (task.status === 'CANCELLED' || task.status === 'SKIPPED') return;
+
+        // 3a. VERIFYING
+        await this.transitionTask(projectId, taskId, task.status, 'VERIFYING', 'Running verification commands');
+        const commands =
+          task.verification_commands.length > 0
+            ? task.verification_commands
+            : project.verification_commands;
+        const verification = await runVerificationCommands({
+          workingDir: worktreePath,
+          commands,
+          allowedPrefixes: project.allowed_command_prefixes,
+        });
+        await query(
+          `UPDATE tasks SET last_verification_results = $1::jsonb, updated_at = NOW() WHERE id = $2`,
+          [JSON.stringify(verification), taskId],
+        );
+
+        // 3b. REVIEWING (Claude — read-only, inspecting actual Git diff & test output)
+        await this.transitionTask(projectId, taskId, 'VERIFYING', 'REVIEWING', 'Independent Claude code review');
+        const diffSnap = await gitService.collectDiffSnapshot(worktreePath, project.dev_branch);
+        lastChangedFiles = diffSnap.changedFiles;
+        const scopeCheck = validateAllowedFilesScope(diffSnap.changedFiles, task.allowed_files);
+
+        const prevReviewsRes = await query<{
+          attempt_number: number;
+          decision: string;
+          summary: string;
+        }>(
+          `SELECT attempt_number, decision, summary FROM task_reviews WHERE task_id = $1 ORDER BY attempt_number ASC`,
+          [taskId],
+        );
+
+        const attemptNumber = task.review_attempts + 1;
+        const reviewResult = await this.runClaudeReview({
+          project,
+          task,
+          worktreePath,
+          attemptNumber,
+          diffSnap,
+          verification,
+          scopeViolations: scopeCheck.violations,
+          previousReviews: prevReviewsRes.rows.map((r) => ({
+            attemptNumber: r.attempt_number,
+            decision: r.decision,
+            summary: r.summary,
+          })),
+        });
+
+        if (!reviewResult) {
+          // Infrastructure failure already escalated inside runClaudeReview
+          return;
+        }
+
+        const { review, executionId } = reviewResult;
+        await query(
+          `INSERT INTO task_reviews (
+            task_id, attempt_number, execution_id, decision, summary, issues,
+            fix_prompt, requires_human_intervention, git_diff, changed_files, verification_results
+          ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10::jsonb,$11::jsonb)`,
+          [
+            taskId,
+            attemptNumber,
+            executionId,
+            review.status,
+            review.summary,
+            JSON.stringify(review.issues),
+            review.fixPrompt || null,
+            review.requiresHumanIntervention,
+            diffSnap.diff,
+            JSON.stringify(diffSnap.changedFiles),
+            JSON.stringify(verification.results),
+          ],
+        );
+        await query(`UPDATE tasks SET review_attempts = $1, updated_at = NOW() WHERE id = $2`, [
+          attemptNumber,
+          taskId,
+        ]);
+
+        if (
+          review.status === 'blocked' ||
+          review.status === 'human_review_required' ||
+          review.requiresHumanIntervention
+        ) {
+          await this.transitionTask(
+            projectId,
+            taskId,
+            'REVIEWING',
+            'AWAITING_HUMAN',
+            `Claude review requested human intervention: ${review.summary}`,
+          );
+          await this.createApprovalGate({
+            projectId,
+            taskId,
+            gateType: 'human_intervention',
+            title: `Human review required for ${task.task_key}`,
+            description: review.summary,
+            payload: { issues: review.issues, decision: review.status },
+          });
+          return;
+        }
+
+        if (review.status === 'rejected') {
+          if (attemptNumber >= maxAttempts) {
+            await this.transitionTask(
+              projectId,
+              taskId,
+              'REVIEWING',
+              'AWAITING_HUMAN',
+              `Exceeded maximum review correction attempts (${maxAttempts})`,
+            );
+            await this.createApprovalGate({
+              projectId,
+              taskId,
+              gateType: 'human_intervention',
+              title: `${task.task_key} reached max review attempts (${maxAttempts})`,
+              description: review.summary,
+              payload: { issues: review.issues, attempts: attemptNumber },
+            });
+            return;
+          }
+
+          // 3c. FIXING in the SAME Codex session & SAME worktree
+          await this.transitionTask(
+            projectId,
+            taskId,
+            'REVIEWING',
+            'FIXING',
+            `Sending corrective prompt to Codex session (attempt ${attemptNumber}/${maxAttempts})`,
+          );
+
+          const fixPrompt = buildCodexFixPrompt({
+            taskKey: task.task_key,
+            attemptNumber,
+            reviewSummary: review.summary,
+            issues: review.issues,
+            fixPrompt: review.fixPrompt || review.summary,
+          });
+
+          let fixResult = await this.runTrackedAgent({
+            projectId,
+            taskId,
+            sessionId: codexSessionDbId,
+            agentType: 'codex',
+            phase: 'fixing',
+            workingDir: worktreePath,
+            prompt: fixPrompt,
+            model: project.codex_model,
+            resumeExternalSessionId: codexExternalId,
+          });
+
+          // If Codex session resume failed because session is unavailable, mark incident & reconstruct context
+          if (
+            fixResult.status === 'failed' &&
+            codexExternalId &&
+            /session|thread|not\s+found|unavailable/i.test(
+              `${fixResult.errorMessage || ''} ${fixResult.rawStderr}`,
+            )
+          ) {
+            logger.warn(
+              { taskId, codexExternalId },
+              'Codex session unavailable during fix; marking incident and reconstructing context',
+            );
+            await query(
+              `UPDATE agent_sessions SET status = 'unavailable', last_error = $1, updated_at = NOW() WHERE id = $2`,
+              [fixResult.errorMessage || 'Session unavailable during resume', codexSessionDbId],
+            );
+            const previousSessionId: string | null = codexSessionDbId;
+            const newSess: { rows: Array<{ id: string }> } = await query<{ id: string }>(
+              `INSERT INTO agent_sessions (project_id, task_id, agent_type, role, working_dir, worktree_path, branch_name, status, metadata)
+               VALUES ($1, $2, 'codex', 'implementation', $3, $3, $4, 'active', $5::jsonb) RETURNING id`,
+              [
+                projectId,
+                taskId,
+                worktreePath,
+                branchName,
+                JSON.stringify({ reconstructedFrom: previousSessionId }),
+              ],
+            );
+            codexSessionDbId = newSess.rows[0].id;
+            codexExternalId = undefined;
+            await query(`UPDATE tasks SET codex_session_id = $1 WHERE id = $2`, [
+              codexSessionDbId,
+              taskId,
+            ]);
+
+            const reconstructedPrompt = buildCodexFixPrompt({
+              taskKey: task.task_key,
+              attemptNumber,
+              reviewSummary: review.summary,
+              issues: review.issues,
+              fixPrompt: review.fixPrompt || review.summary,
+              reconstructedContext: `Task: ${task.title}\nDescription: ${task.description}\nChanged files so far: ${diffSnap.changedFiles.join(', ')}`,
+            });
+
+            fixResult = await this.runTrackedAgent({
+              projectId,
+              taskId,
+              sessionId: codexSessionDbId,
+              agentType: 'codex',
+              phase: 'fixing',
+              workingDir: worktreePath,
+              prompt: reconstructedPrompt,
+              model: project.codex_model,
+            });
+            if (fixResult.sessionId) {
+              codexExternalId = fixResult.sessionId;
+              await query(
+                `UPDATE agent_sessions SET external_session_id = $1, updated_at = NOW() WHERE id = $2`,
+                [codexExternalId, codexSessionDbId],
+              );
+            }
+          }
+
+          if (fixResult.status !== 'succeeded') {
+            await this.handleTaskAgentFailure(projectId, taskId, 'FIXING', 'codex', fixResult);
+            return;
+          }
+
+          continue;
+        }
+
+        // APPROVED! Check sensitive-changes security gate
+        const sensitiveReasons = detectSensitiveChanges(diffSnap.changedFiles, diffSnap.diff);
+        if (sensitiveReasons.length > 0) {
+          const gateOk = await this.hasApprovedGate(projectId, taskId, 'security_gate');
+          if (!gateOk) {
+            await this.transitionTask(
+              projectId,
+              taskId,
+              'REVIEWING',
+              'AWAITING_HUMAN',
+              `Security gate triggered: ${sensitiveReasons.join('; ')}`,
+            );
+            await this.createApprovalGate({
+              projectId,
+              taskId,
+              gateType: 'security_gate',
+              title: `Security approval required for ${task.task_key}`,
+              description: sensitiveReasons.join('\n'),
+              payload: { reasons: sensitiveReasons, changedFiles: diffSnap.changedFiles },
+            });
+            return;
+          }
+        }
+
+        approvedReviewSummary = review.summary;
+        break;
+      }
+
+      // 4. UPDATING_DOCUMENTATION (Claude)
+      await this.transitionTask(
+        projectId,
+        taskId,
+        'REVIEWING',
+        'UPDATING_DOCUMENTATION',
+        'Updating project documentation after approval',
+      );
+      await this.runClaudeDocsUpdate({
+        project,
+        task: (await this.getTask(taskId))!,
+        worktreePath,
+        changedFiles: lastChangedFiles,
+        reviewSummary: approvedReviewSummary,
+      });
+
+      // Final verification after documentation update
+      const finalCommands =
+        task.verification_commands.length > 0
+          ? task.verification_commands
+          : project.verification_commands;
+      if (finalCommands.length > 0) {
+        const finalVerif = await runVerificationCommands({
+          workingDir: worktreePath,
+          commands: finalCommands,
+          allowedPrefixes: project.allowed_command_prefixes,
+        });
+        if (!finalVerif.allPassed) {
+          await this.transitionTask(
+            projectId,
+            taskId,
+            'UPDATING_DOCUMENTATION',
+            'AWAITING_HUMAN',
+            'Final verification failed after documentation update',
+          );
+          await this.createApprovalGate({
+            projectId,
+            taskId,
+            gateType: 'human_intervention',
+            title: `Final verification failed for ${task.task_key}`,
+            description: 'Verification failed after documentation update.',
+            payload: { results: finalVerif.results },
+          });
+          return;
+        }
+      }
+
+      // 5. COMMITTING & INTEGRATING INTO DEV BRANCH
+      await this.transitionTask(
+        projectId,
+        taskId,
+        'UPDATING_DOCUMENTATION',
+        'COMMITTING',
+        'Committing and integrating approved changes',
+      );
+
+      const commitMsg =
+        gitPolicy.commitConvention === 'conventional'
+          ? `feat(${task.task_key.toLowerCase()}): ${task.title}`
+          : `${task.task_key}: ${task.title}`;
+
+      if (gitPolicy.autoCommit) {
+        await gitService.commitWorktreeChanges(worktreePath, commitMsg);
+      }
+
+      const mergeRes = await gitService.integrateTaskBranch({
+        repoPath: project.repo_path,
+        devBranch: project.dev_branch,
+        taskBranch: branchName,
+        mergeStrategy: gitPolicy.mergeStrategy,
+        commitMessage: `merge(${task.task_key.toLowerCase()}): ${task.title}`,
+      });
+
+      if (!mergeRes.merged) {
+        await this.transitionTask(
+          projectId,
+          taskId,
+          'COMMITTING',
+          'AWAITING_HUMAN',
+          mergeRes.conflict
+            ? `Merge conflict in files: ${mergeRes.conflictFiles.join(', ')}`
+            : mergeRes.error || 'Merge failed',
+        );
+        await this.createApprovalGate({
+          projectId,
+          taskId,
+          gateType: 'merge_conflict',
+          title: `Merge issue integrating ${task.task_key} into ${project.dev_branch}`,
+          description: mergeRes.error || `Conflicting files: ${mergeRes.conflictFiles.join(', ')}`,
+          payload: { conflictFiles: mergeRes.conflictFiles },
+        });
+        return;
+      }
+
+      // If dev_branch moved during parallel work, run post-merge integration tests
+      if (mergeRes.alteredReviewedCode && finalCommands.length > 0) {
+        const postMergeVerif = await runVerificationCommands({
+          workingDir: project.repo_path,
+          commands: finalCommands,
+          allowedPrefixes: project.allowed_command_prefixes,
+        });
+        if (!postMergeVerif.allPassed) {
+          await this.transitionTask(
+            projectId,
+            taskId,
+            'COMMITTING',
+            'AWAITING_HUMAN',
+            'Post-merge integration tests failed on development branch',
+          );
+          await this.createApprovalGate({
+            projectId,
+            taskId,
+            gateType: 'human_intervention',
+            title: `Post-merge integration test failure for ${task.task_key}`,
+            description: 'Integration tests failed after merging parallel task into dev branch.',
+            payload: { results: postMergeVerif.results },
+          });
+          return;
+        }
+      }
+
+      const commitHash = mergeRes.commitHash || (await gitService.getHeadCommit(project.repo_path));
+      await query(`UPDATE tasks SET commit_hash = $1, updated_at = NOW() WHERE id = $2`, [
+        commitHash,
+        taskId,
+      ]);
+
+      // 6. PUSHING
+      await this.transitionTask(projectId, taskId, 'COMMITTING', 'PUSHING', 'Pushing approved changes');
+      if (gitPolicy.autoPush) {
+        try {
+          await gitService.pushBranch({
+            repoPath: project.repo_path,
+            branch: project.dev_branch,
+            gitPolicy,
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          await this.transitionTask(
+            projectId,
+            taskId,
+            'PUSHING',
+            'AWAITING_HUMAN',
+            `Git push failed: ${msg}`,
+          );
+          await this.createApprovalGate({
+            projectId,
+            taskId,
+            gateType: 'human_intervention',
+            title: `Git push failed for ${task.task_key}`,
+            description: msg,
+          });
+          return;
+        }
+      }
+
+      // Cleanup worktree after successful integration
+      await gitService.removeTaskWorktree(project.repo_path, worktreePath).catch(() => {});
+
+      // 7. COMPLETED
+      await query(
+        `UPDATE tasks SET completed_at = NOW(), worktree_path = NULL WHERE id = $1`,
+        [taskId],
+      );
+      await this.transitionTask(
+        projectId,
+        taskId,
+        'PUSHING',
+        'COMPLETED',
+        `Completed and integrated at commit ${commitHash}`,
+        'orchestrator',
+        { commitHash },
+      );
+
+      // Mark Codex session completed
+      if (codexSessionDbId) {
+        await query(`UPDATE agent_sessions SET status = 'completed', updated_at = NOW() WHERE id = $1`, [
+          codexSessionDbId,
+        ]);
+      }
+
+      // Trigger next eligible tasks immediately
+      this.tick().catch((err) => logger.error({ err }, 'Post-completion tick failed'));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      logger.error({ err, taskId }, 'Unhandled error in task lifecycle');
+      await query(`UPDATE tasks SET last_error = $1, updated_at = NOW() WHERE id = $2`, [
+        msg,
+        taskId,
+      ]);
+      const current = await this.getTask(taskId);
+      if (current && !['COMPLETED', 'CANCELLED', 'SKIPPED', 'AWAITING_HUMAN'].includes(current.status)) {
+        await this.transitionTask(projectId, taskId, current.status, 'FAILED', msg);
+        await notificationService.notify({
+          projectId,
+          taskId,
+          eventType: 'critical_error',
+          severity: 'error',
+          title: `Task ${current.task_key} failed`,
+          message: msg,
+        });
+      }
+    } finally {
+      clearInterval(heartbeat);
+      await this.releaseTaskLease(taskId).catch(() => {});
+    }
+  }
+
+  private async runClaudeReview(params: {
+    project: ProjectRow;
+    task: TaskRow;
+    worktreePath: string;
+    attemptNumber: number;
+    diffSnap: { diff: string; changedFiles: string[] };
+    verification: Awaited<ReturnType<typeof runVerificationCommands>>;
+    scopeViolations: string[];
+    previousReviews: Array<{ attemptNumber: number; decision: string; summary: string }>;
+  }): Promise<{ review: ReturnType<typeof ReviewOutputSchema.parse>; executionId: string } | null> {
+    const { project, task } = params;
+    let reviewSessionDbId = task.claude_review_session_id;
+    let reviewExternalId: string | undefined;
+    let isNew = false;
+
+    if (reviewSessionDbId) {
+      const s = await query<{ external_session_id: string | null }>(
+        `SELECT external_session_id FROM agent_sessions WHERE id = $1`,
+        [reviewSessionDbId],
+      );
+      reviewExternalId = s.rows[0]?.external_session_id || undefined;
+    } else {
+      isNew = true;
+      reviewExternalId = crypto.randomUUID();
+      const ins = await query<{ id: string }>(
+        `INSERT INTO agent_sessions (project_id, task_id, agent_type, role, external_session_id, working_dir, worktree_path, status)
+         VALUES ($1, $2, 'claude', 'review', $3, $4, $4, 'active') RETURNING id`,
+        [project.id, task.id, reviewExternalId, params.worktreePath],
+      );
+      reviewSessionDbId = ins.rows[0].id;
+      await query(`UPDATE tasks SET claude_review_session_id = $1 WHERE id = $2`, [
+        reviewSessionDbId,
+        task.id,
+      ]);
+    }
+
+    const basePrompt = buildClaudeReviewPrompt({
+      taskKey: task.task_key,
+      title: task.title,
+      description: task.description,
+      acceptanceCriteria: task.acceptance_criteria,
+      allowedFiles: task.allowed_files,
+      attemptNumber: params.attemptNumber,
+      changedFiles: params.diffSnap.changedFiles,
+      gitDiff: params.diffSnap.diff,
+      verification: params.verification,
+      previousReviews: params.previousReviews,
+      scopeViolations: params.scopeViolations,
+    });
+
+    // Retry once on malformed structured output
+    for (let parseTry = 0; parseTry < 2; parseTry++) {
+      const prompt =
+        parseTry === 0
+          ? basePrompt
+          : `${basePrompt}\n\nYour previous output was not valid JSON matching the schema. Return ONLY valid JSON.`;
+
+      const execOut = await this.runTrackedAgentWithId({
+        projectId: project.id,
+        taskId: task.id,
+        sessionId: reviewSessionDbId,
+        agentType: 'claude',
+        phase: 'reviewing',
+        workingDir: params.worktreePath,
+        prompt,
+        model: project.claude_model,
+        systemPrompt: CLAUDE_ARCHITECT_SYSTEM_PROMPT,
+        externalSessionId: isNew && parseTry === 0 ? reviewExternalId : undefined,
+        resumeExternalSessionId: isNew && parseTry === 0 ? undefined : reviewExternalId,
+        jsonSchema: REVIEW_JSON_SCHEMA,
+        readOnly: true,
+      });
+
+      if (execOut.result.status !== 'succeeded') {
+        await this.handleTaskAgentFailure(
+          project.id,
+          task.id,
+          'REVIEWING',
+          'claude',
+          execOut.result,
+        );
+        return null;
+      }
+
+      const parsed = ReviewOutputSchema.safeParse(execOut.result.structuredOutput);
+      if (parsed.success) {
+        return { review: parsed.data, executionId: execOut.executionId };
+      }
+      isNew = false;
+    }
+
+    await this.transitionTask(
+      project.id,
+      task.id,
+      'REVIEWING',
+      'AWAITING_HUMAN',
+      'Claude returned invalid structured review output after retry',
+    );
+    await this.createApprovalGate({
+      projectId: project.id,
+      taskId: task.id,
+      gateType: 'human_intervention',
+      title: `Invalid review schema output for ${task.task_key}`,
+      description: 'Claude review response could not be validated against ReviewOutputSchema.',
+    });
+    return null;
+  }
+
+  private async runClaudeDocsUpdate(params: {
+    project: ProjectRow;
+    task: TaskRow;
+    worktreePath: string;
+    changedFiles: string[];
+    reviewSummary: string;
+  }): Promise<void> {
+    const docSessionExtId = crypto.randomUUID();
+    const sessIns = await query<{ id: string }>(
+      `INSERT INTO agent_sessions (project_id, task_id, agent_type, role, external_session_id, working_dir, worktree_path, status)
+       VALUES ($1, $2, 'claude', 'documentation', $3, $4, $4, 'active') RETURNING id`,
+      [params.project.id, params.task.id, docSessionExtId, params.worktreePath],
+    );
+    const dbSessionId = sessIns.rows[0].id;
+
+    const prompt = buildClaudeDocsUpdatePrompt({
+      taskKey: params.task.task_key,
+      title: params.task.title,
+      description: params.task.description,
+      changedFiles: params.changedFiles,
+      docsPaths: params.project.docs_paths,
+      reviewSummary: params.reviewSummary,
+    });
+
+    const result = await this.runTrackedAgent({
+      projectId: params.project.id,
+      taskId: params.task.id,
+      sessionId: dbSessionId,
+      agentType: 'claude',
+      phase: 'documentation',
+      workingDir: params.worktreePath,
+      prompt,
+      model: params.project.claude_model,
+      systemPrompt: CLAUDE_ARCHITECT_SYSTEM_PROMPT,
+      externalSessionId: docSessionExtId,
+      jsonSchema: DOCS_UPDATE_JSON_SCHEMA,
+      allowedTools: ['Read', 'Glob', 'Grep', 'Edit', 'Write'],
+    });
+
+    if (result.status === 'succeeded' && result.structuredOutput) {
+      DocsUpdateOutputSchema.safeParse(result.structuredOutput);
+    }
+    await query(`UPDATE agent_sessions SET status = 'completed', updated_at = NOW() WHERE id = $1`, [
+      dbSessionId,
+    ]);
+  }
+
+  // -------------------------------------------------------------------------
+  // Manual Controls & Session Messaging
+  // -------------------------------------------------------------------------
+
+  async pauseProject(projectId: string): Promise<void> {
+    await query(`UPDATE projects SET status = 'PAUSED', updated_at = NOW() WHERE id = $1`, [
+      projectId,
+    ]);
+    eventBus.emitEvent({ type: 'project.updated', projectId, payload: { status: 'PAUSED' } });
+  }
+
+  async resumeProject(projectId: string): Promise<void> {
+    await query(`UPDATE projects SET status = 'ACTIVE', updated_at = NOW() WHERE id = $1`, [
+      projectId,
+    ]);
+    eventBus.emitEvent({ type: 'project.updated', projectId, payload: { status: 'ACTIVE' } });
+    this.tick().catch((err) => logger.error({ err }, 'Resume tick failed'));
+  }
+
+  async cancelTask(taskId: string): Promise<{ killedProcesses: number }> {
+    const task = await this.getTask(taskId);
+    if (!task) throw new Error('Task not found');
+    const killedProcesses = processRegistry.cancelByTask(taskId);
+    await this.transitionTask(
+      task.project_id,
+      taskId,
+      task.status,
+      'CANCELLED',
+      'Cancelled by user',
+      'human',
+    );
+    await this.releaseTaskLease(taskId);
+    return { killedProcesses };
+  }
+
+  async retryTask(taskId: string, resetSession = false): Promise<void> {
+    const task = await this.getTask(taskId);
+    if (!task) throw new Error('Task not found');
+    if (resetSession) {
+      await query(
+        `UPDATE tasks SET codex_session_id = NULL, review_attempts = 0, last_error = NULL WHERE id = $1`,
+        [taskId],
+      );
+    } else {
+      await query(`UPDATE tasks SET last_error = NULL WHERE id = $1`, [taskId]);
+    }
+    await this.transitionTask(
+      task.project_id,
+      taskId,
+      task.status,
+      'TASK_READY',
+      resetSession ? 'Reassigned/retried with fresh session' : 'Retried by user',
+      'human',
+    );
+    this.tick().catch((err) => logger.error({ err }, 'Retry tick failed'));
+  }
+
+  async skipTask(taskId: string, reason = 'Skipped by user'): Promise<void> {
+    const task = await this.getTask(taskId);
+    if (!task) throw new Error('Task not found');
+    processRegistry.cancelByTask(taskId);
+    await this.transitionTask(task.project_id, taskId, task.status, 'SKIPPED', reason, 'human');
+    this.tick().catch((err) => logger.error({ err }, 'Skip tick failed'));
+  }
+
+  async resolveApproval(
+    approvalId: string,
+    decision: 'approved' | 'rejected',
+    note?: string,
+  ): Promise<void> {
+    const res = await query<{
+      id: string;
+      project_id: string;
+      task_id: string | null;
+      gate_type: string;
+    }>(
+      `UPDATE human_approvals
+       SET status = $1, resolution_note = $2, resolved_by = 'human', resolved_at = NOW()
+       WHERE id = $3 AND status = 'pending'
+       RETURNING id, project_id, task_id, gate_type`,
+      [decision, note ?? null, approvalId],
+    );
+    if (res.rowCount === 0) throw new Error('Pending approval not found');
+    const approval = res.rows[0];
+
+    eventBus.emitEvent({
+      type: 'approval.resolved',
+      projectId: approval.project_id,
+      taskId: approval.task_id ?? undefined,
+      payload: { id: approvalId, decision, note },
+    });
+
+    if (approval.gate_type === 'plan_approval' && decision === 'approved') {
+      await this.approvePlanAndStart(approval.project_id, true);
+      return;
+    }
+
+    if (decision === 'approved') {
+      if (approval.task_id) {
+        await this.retryTask(approval.task_id, false);
+      }
+      if (approval.gate_type === 'rate_limit' || approval.gate_type === 'auth_expired') {
+        await this.resumeProject(approval.project_id);
+      }
+    } else if (approval.task_id) {
+      const task = await this.getTask(approval.task_id);
+      if (task) {
+        await this.transitionTask(
+          approval.project_id,
+          approval.task_id,
+          task.status,
+          'CANCELLED',
+          `Approval rejected by human: ${note || 'no note'}`,
+          'human',
+        );
+      }
+    }
+  }
+
+  async sendManualSessionMessage(sessionId: string, message: string) {
+    const sessRes = await query<{
+      id: string;
+      project_id: string;
+      task_id: string | null;
+      agent_type: 'claude' | 'codex';
+      external_session_id: string | null;
+      working_dir: string;
+      worktree_path: string | null;
+    }>(`SELECT * FROM agent_sessions WHERE id = $1`, [sessionId]);
+    if (sessRes.rowCount === 0) throw new Error('Agent session not found');
+    const sess = sessRes.rows[0];
+    const project = await this.getProject(sess.project_id);
+    if (!project) throw new Error('Project not found');
+
+    const result = await this.runTrackedAgent({
+      projectId: sess.project_id,
+      taskId: sess.task_id,
+      sessionId: sess.id,
+      agentType: sess.agent_type,
+      phase: 'manual',
+      workingDir: sess.worktree_path || sess.working_dir,
+      prompt: message,
+      model: sess.agent_type === 'claude' ? project.claude_model : project.codex_model,
+      resumeExternalSessionId: sess.external_session_id || undefined,
+    });
+
+    return result;
+  }
+
+  // -------------------------------------------------------------------------
+  // Tracked Agent Execution & Failure Handling
+  // -------------------------------------------------------------------------
+
+  private async runTrackedAgent(params: {
+    projectId: string;
+    taskId: string | null;
+    sessionId: string | null;
+    agentType: 'claude' | 'codex';
+    phase: 'refinement' | 'planning' | 'implementing' | 'fixing' | 'reviewing' | 'documentation' | 'manual';
+    workingDir: string;
+    prompt: string;
+    model?: string | null;
+    systemPrompt?: string;
+    externalSessionId?: string;
+    resumeExternalSessionId?: string;
+    jsonSchema?: Record<string, unknown>;
+    readOnly?: boolean;
+    allowedTools?: string[];
+  }): Promise<AgentExecutionResult> {
+    const out = await this.runTrackedAgentWithId(params);
+    return out.result;
+  }
+
+  private async runTrackedAgentWithId(params: {
+    projectId: string;
+    taskId: string | null;
+    sessionId: string | null;
+    agentType: 'claude' | 'codex';
+    phase: 'refinement' | 'planning' | 'implementing' | 'fixing' | 'reviewing' | 'documentation' | 'manual';
+    workingDir: string;
+    prompt: string;
+    model?: string | null;
+    systemPrompt?: string;
+    externalSessionId?: string;
+    resumeExternalSessionId?: string;
+    jsonSchema?: Record<string, unknown>;
+    readOnly?: boolean;
+    allowedTools?: string[];
+  }): Promise<{ executionId: string; result: AgentExecutionResult }> {
+    const ins = await query<{ id: string }>(
+      `INSERT INTO agent_executions (project_id, task_id, session_id, agent_type, phase, prompt, status)
+       VALUES ($1, $2, $3, $4, $5, $6, 'running') RETURNING id`,
+      [
+        params.projectId,
+        params.taskId,
+        params.sessionId,
+        params.agentType,
+        params.phase,
+        params.prompt,
+      ],
+    );
+    const executionId = ins.rows[0].id;
+
+    eventBus.emitEvent({
+      type: 'agent.started',
+      projectId: params.projectId,
+      taskId: params.taskId ?? undefined,
+      executionId,
+      payload: { agentType: params.agentType, phase: params.phase },
+    });
+
+    const adapter = params.agentType === 'claude' ? this.claude : this.codex;
+    const result = await adapter.run({
+      workingDir: params.workingDir,
+      prompt: params.prompt,
+      sessionId: params.externalSessionId,
+      resumeSessionId: params.resumeExternalSessionId,
+      model: params.model,
+      jsonSchema: params.jsonSchema,
+      systemPrompt: params.systemPrompt,
+      readOnly: params.readOnly,
+      allowedTools: params.allowedTools,
+      executionId,
+      onSpawn: (pid, child) => {
+        processRegistry.register({
+          executionId,
+          taskId: params.taskId ?? undefined,
+          projectId: params.projectId,
+          pid,
+          child,
+          startedAt: Date.now(),
+        });
+        query(`UPDATE agent_executions SET pid = $1 WHERE id = $2`, [pid, executionId]).catch(
+          () => {},
+        );
+      },
+      onStdout: (chunk) => {
+        eventBus.emitEvent({
+          type: 'agent.output',
+          projectId: params.projectId,
+          taskId: params.taskId ?? undefined,
+          executionId,
+          payload: { stream: 'stdout', agentType: params.agentType, chunk },
+        });
+      },
+      onStderr: (chunk) => {
+        eventBus.emitEvent({
+          type: 'agent.output',
+          projectId: params.projectId,
+          taskId: params.taskId ?? undefined,
+          executionId,
+          payload: { stream: 'stderr', agentType: params.agentType, chunk },
+        });
+      },
+    });
+
+    processRegistry.unregister(executionId);
+
+    await query(
+      `UPDATE agent_executions
+       SET status = $1, exit_code = $2, raw_stdout = $3, raw_stderr = $4,
+           parsed_output = $5::jsonb, duration_ms = $6, error_message = $7, finished_at = NOW()
+       WHERE id = $8`,
+      [
+        result.status,
+        result.exitCode,
+        result.rawStdout,
+        result.rawStderr,
+        result.structuredOutput !== undefined ? JSON.stringify(result.structuredOutput) : null,
+        result.durationMs,
+        result.errorMessage ?? null,
+        executionId,
+      ],
+    );
+
+    if (params.sessionId && result.sessionId) {
+      await query(
+        `UPDATE agent_sessions SET external_session_id = $1, last_used_at = NOW(), updated_at = NOW() WHERE id = $2`,
+        [result.sessionId, params.sessionId],
+      );
+    }
+
+    eventBus.emitEvent({
+      type: 'agent.finished',
+      projectId: params.projectId,
+      taskId: params.taskId ?? undefined,
+      executionId,
+      payload: {
+        agentType: params.agentType,
+        phase: params.phase,
+        status: result.status,
+        durationMs: result.durationMs,
+      },
+    });
+
+    return { executionId, result };
+  }
+
+  private async handleTaskAgentFailure(
+    projectId: string,
+    taskId: string,
+    fromState: string,
+    agentType: 'claude' | 'codex',
+    result: AgentExecutionResult,
+  ): Promise<void> {
+    if (result.status === 'cancelled') {
+      return;
+    }
+
+    if (result.status === 'rate_limited' || result.status === 'auth_expired') {
+      await this.transitionTask(
+        projectId,
+        taskId,
+        fromState,
+        'TASK_READY',
+        `Paused due to ${agentType} ${result.status}`,
+      );
+      await this.handleAgentInfrastructureFailure(projectId, taskId, agentType, result);
+      return;
+    }
+
+    await query(`UPDATE tasks SET last_error = $1, updated_at = NOW() WHERE id = $2`, [
+      result.errorMessage || `Agent ${agentType} failed (${result.status})`,
+      taskId,
+    ]);
+    await this.transitionTask(
+      projectId,
+      taskId,
+      fromState,
+      'AWAITING_HUMAN',
+      result.errorMessage || `${agentType} execution failed (${result.status})`,
+    );
+    await this.createApprovalGate({
+      projectId,
+      taskId,
+      gateType: 'human_intervention',
+      title: `${agentType.toUpperCase()} execution failed (${result.status})`,
+      description: result.errorMessage || 'Inspect execution logs and retry or reassign.',
+    });
+  }
+
+  private async handleAgentInfrastructureFailure(
+    projectId: string,
+    taskId: string | null,
+    agentType: 'claude' | 'codex',
+    result: AgentExecutionResult,
+  ): Promise<void> {
+    if (result.status === 'rate_limited') {
+      await this.pauseProject(projectId);
+      await this.createApprovalGate({
+        projectId,
+        taskId,
+        gateType: 'rate_limit',
+        title: `${agentType.toUpperCase()} usage/rate limit reached`,
+        description: `Project paused automatically. Resume once ${agentType} quota resets. Details: ${result.errorMessage || ''}`,
+      });
+    } else if (result.status === 'auth_expired') {
+      await this.pauseProject(projectId);
+      await this.createApprovalGate({
+        projectId,
+        taskId,
+        gateType: 'auth_expired',
+        title: `${agentType.toUpperCase()} authentication expired`,
+        description: `Project paused. Re-authenticate ${agentType} CLI on the server and approve/resume.`,
+      });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Helpers
+  // -------------------------------------------------------------------------
+
+  async getProject(projectId: string): Promise<ProjectRow | null> {
+    const res = await query<ProjectRow>(`SELECT * FROM projects WHERE id = $1`, [projectId]);
+    return res.rows[0] ?? null;
+  }
+
+  async getTask(taskId: string): Promise<TaskRow | null> {
+    const res = await query<TaskRow>(`SELECT * FROM tasks WHERE id = $1`, [taskId]);
+    return res.rows[0] ?? null;
+  }
+
+  private async getLatestSession(
+    projectId: string,
+    taskId: string | null,
+    agentType: 'claude' | 'codex',
+    role: string,
+  ): Promise<{ id: string; external_session_id: string | null } | null> {
+    const res = await query<{ id: string; external_session_id: string | null }>(
+      `SELECT id, external_session_id FROM agent_sessions
+       WHERE project_id = $1 AND ($2::uuid IS NULL OR task_id = $2) AND agent_type = $3 AND role = $4
+       ORDER BY created_at DESC LIMIT 1`,
+      [projectId, taskId, agentType, role],
+    );
+    return res.rows[0] ?? null;
+  }
+
+  private async hasApprovedGate(
+    projectId: string,
+    taskId: string,
+    gateType: string,
+  ): Promise<boolean> {
+    const res = await query<{ id: string }>(
+      `SELECT id FROM human_approvals
+       WHERE project_id = $1 AND task_id = $2 AND gate_type = $3 AND status = 'approved'
+       LIMIT 1`,
+      [projectId, taskId, gateType],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+}
