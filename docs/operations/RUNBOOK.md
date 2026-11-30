@@ -60,7 +60,7 @@ docker compose up -d postgres
 | Symptom | Cause | Fix |
 | :--- | :--- | :--- |
 | Port 3000 already in use | Another local dev server is running | `./scripts/start.sh` automatically selects the next free port (3001, 3002, 4100...) |
-| `Claude: Auth Needed` | Claude Code CLI not logged in | Run `/home/alireza/.config/Claude/claude-code/2.1.330/d53a3f9aab93/claude auth login` |
-| `Codex: Auth Needed` | ChatGPT session expired | Run `/usr/lib/chatgpt/resources/codex login` |
+| `Claude: Auth Needed` | Claude Code CLI not logged in | Run `claude auth login` |
+| `Codex: Auth Needed` | ChatGPT session expired | Run `codex login` |
 | `Repository path is outside ALLOWED_REPO_ROOTS` | Repo outside authorized directories | Add parent folder to `ALLOWED_REPO_ROOTS` in `.env` and run `./scripts/restart.sh` |
 | Dirty working tree error | Uncommitted local edits in target repo | Commit or stash your edits before running autonomous tasks |

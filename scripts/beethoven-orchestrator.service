@@ -5,6 +5,7 @@ After=network.target docker.service
 [Service]
 Type=simple
 WorkingDirectory=/home/alireza/MyProject/Beethoven/orchestrator
+Environment=PATH=/home/alireza/.local/bin:/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=/home/alireza/MyProject/Beethoven/.env
 ExecStart=/usr/local/bin/node /home/alireza/MyProject/Beethoven/orchestrator/dist/index.js
 Restart=always

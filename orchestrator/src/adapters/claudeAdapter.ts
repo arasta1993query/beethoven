@@ -116,7 +116,8 @@ export class ClaudeCliAdapter implements IClaudeAdapter {
       args.push('--allowedTools', options.allowedTools.join(','));
     }
 
-    args.push(options.prompt);
+    // End variadic flags (--tools / --allowedTools) before passing the positional prompt
+    args.push('--', options.prompt);
 
     return new Promise<AgentExecutionResult>((resolve) => {
       let stdout = '';

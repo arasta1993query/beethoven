@@ -68,10 +68,8 @@ export function loadConfig(): AppConfig {
     apiToken: process.env.ORCHESTRATOR_API_TOKEN || 'dev_token',
     dashboardAdminUser: process.env.DASHBOARD_ADMIN_USER || 'admin',
     dashboardAdminPassword: process.env.DASHBOARD_ADMIN_PASSWORD || 'admin',
-    claudeCliPath:
-      process.env.CLAUDE_CLI_PATH ||
-      '/home/alireza/.config/Claude/claude-code/2.1.330/d53a3f9aab93/claude',
-    codexCliPath: process.env.CODEX_CLI_PATH || '/usr/lib/chatgpt/resources/codex',
+    claudeCliPath: process.env.CLAUDE_CLI_PATH || 'claude',
+    codexCliPath: process.env.CODEX_CLI_PATH || 'codex',
     defaultClaudeModel: process.env.DEFAULT_CLAUDE_MODEL || '',
     defaultCodexModel: process.env.DEFAULT_CODEX_MODEL || '',
     useAnthropicApiKey: parseBoolEnv('USE_ANTHROPIC_API_KEY', false),

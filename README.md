@@ -38,13 +38,13 @@ Reuse your existing official subscriptions (no paid API keys required unless exp
 
 - **Codex CLI (ChatGPT Plus/Pro)**:
   ```bash
-  /usr/lib/chatgpt/resources/codex login
-  /usr/lib/chatgpt/resources/codex login status
+  codex login
+  codex login status
   ```
 - **Claude Code CLI (Claude Pro/Max)**:
   ```bash
-  /home/alireza/.config/Claude/claude-code/2.1.330/d53a3f9aab93/claude auth login
-  /home/alireza/.config/Claude/claude-code/2.1.330/d53a3f9aab93/claude auth status
+  claude auth login
+  claude auth status
   ```
 
 ## Documentation
