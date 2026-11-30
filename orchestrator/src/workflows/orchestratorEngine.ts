@@ -861,13 +861,21 @@ export class OrchestratorEngine {
         throw new Error(`Circular dependency detected: ${cycle.join(' -> ')}`);
       }
 
+      // Sanitize verification commands against project security policy (drop non-allowlisted extras like `grep || true` with a warning instead of discarding the entire plan)
       for (const task of plan.tasks) {
+        const safeCommands: string[] = [];
         for (const cmd of task.verificationCommands) {
           const check = validateVerificationCommand(cmd, project.allowed_command_prefixes);
-          if (!check.valid) {
-            throw new Error(`Task ${task.taskId} has disallowed verification command: ${check.reason}`);
+          if (check.valid) {
+            safeCommands.push(cmd);
+          } else {
+            logger.warn(
+              { projectId, taskId: task.taskId, cmd, reason: check.reason },
+              'Dropped disallowed verification command from planned task',
+            );
           }
         }
+        task.verificationCommands = safeCommands;
       }
 
       const insertedTasks = await this.insertPlannedTasks(

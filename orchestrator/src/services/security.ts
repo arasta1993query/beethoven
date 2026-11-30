@@ -48,6 +48,10 @@ export interface ParsedVerificationCommand {
  * `cd backend && dotnet tool restore && dotnet build -warnaserror`) into individual
  * validated steps without invoking a shell or allowing arbitrary shell operators.
  */
+function stripQuotedStrings(input: string): string {
+  return input.replace(/"[^"]*"|'[^']*'/g, '""');
+}
+
 export function parseVerificationCommand(raw: string): {
   valid: boolean;
   parsed?: ParsedVerificationCommand;
@@ -58,7 +62,7 @@ export function parseVerificationCommand(raw: string): {
     return { valid: false, reason: 'Empty command' };
   }
 
-  // Split ONLY on `&&` (all other shell operators like `;`, `|`, `$`, `` ` ``, `<`, `>`, single `&` remain forbidden)
+  // Split ONLY on `&&` (all other unquoted shell operators remain forbidden)
   const segments = trimmed.split(/\s*&&\s*/).filter(Boolean);
   if (segments.length === 0) {
     return { valid: false, reason: 'Empty command' };
@@ -81,7 +85,15 @@ export function parseVerificationCommand(raw: string): {
       continue;
     }
 
-    for (const pattern of FORBIDDEN_SHELL_PATTERNS) {
+    // Check unquoted text for shell operators (so --filter "A|B" inside quotes is allowed safely via spawn)
+    const unquoted = stripQuotedStrings(seg);
+    if (FORBIDDEN_SHELL_PATTERNS[0].test(unquoted)) {
+      return {
+        valid: false,
+        reason: `Command contains forbidden shell operator or unsafe pattern: ${trimmed}`,
+      };
+    }
+    for (const pattern of FORBIDDEN_SHELL_PATTERNS.slice(1)) {
       if (pattern.test(seg)) {
         return {
           valid: false,
