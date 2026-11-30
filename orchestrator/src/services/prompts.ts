@@ -190,12 +190,17 @@ export function buildClaudeReviewPrompt(params: {
   postMergeRereview?: boolean;
 }): string {
   const verificationText = params.verification.results
-    .map(
-      (r) =>
-        `- \`${r.command}\`: ${r.passed ? 'PASS' : 'FAIL'} (exit=${r.exitCode}, ${r.durationMs}ms)${
-          r.error ? ` ERROR: ${r.error}` : ''
-        }\n  stdout: ${r.stdout.slice(-1500)}\n  stderr: ${r.stderr.slice(-1500)}`,
-    )
+    .map((r) => {
+      const header = `- \`${r.command}\`: ${r.passed ? 'PASS' : 'FAIL'} (exit=${r.exitCode}, ${r.durationMs}ms)${
+        r.error ? ` ERROR: ${r.error}` : ''
+      }`;
+      // Keep passing output compact; include full tail on failures
+      if (r.passed) {
+        const lastLines = r.stdout.trim().split('\n').slice(-4).join('\n');
+        return lastLines ? `${header}\n  ${lastLines}` : header;
+      }
+      return `${header}\n  stdout: ${r.stdout.slice(-2000)}\n  stderr: ${r.stderr.slice(-2000)}`;
+    })
     .join('\n');
 
   const priorText =
@@ -205,12 +210,17 @@ export function buildClaudeReviewPrompt(params: {
           .join('\n')
       : 'None';
 
+  // Only inline the raw diff when small (< 6 KB); for larger changes let Claude inspect
+  // the actual files directly in the worktree using Read, Glob, and Grep (saves tokens and avoids truncation).
+  const includeInlineDiff = params.gitDiff.length > 0 && params.gitDiff.length <= 6_000;
+
   return [
     `Perform an independent code review for task ${params.taskKey}: ${params.title} (Review Attempt #${params.attemptNumber}).`,
     params.postMergeRereview
       ? 'NOTE: This is a post-merge re-review because the development branch advanced while this task was being implemented.'
       : '',
-    'Review the ACTUAL code diff and verification output below. Do NOT trust any agent self-report.',
+    'You are running directly inside the task Git worktree with Read, Glob, and Grep tools.',
+    'Inspect the actual changed files directly as needed to verify every acceptance criterion, architecture alignment, security, and edge cases. Do NOT trust any agent self-report.',
     '',
     `Task Description:\n${params.description}`,
     '',
@@ -221,7 +231,7 @@ export function buildClaudeReviewPrompt(params: {
     params.changedFiles.join('\n') || '(none)',
     '',
     params.scopeViolations.length > 0
-      ? `WARNING — Files modified outside allowedFiles scope: ${params.scopeViolations.join(', ')}`
+      ? `NOTE — Files modified outside allowedFiles scope (${params.scopeViolations.length}): ${params.scopeViolations.slice(0, 20).join(', ')}`
       : '',
     '',
     `Verification Results (allPassed=${params.verification.allPassed}):`,
@@ -230,10 +240,9 @@ export function buildClaudeReviewPrompt(params: {
     'Previous Review History:',
     priorText,
     '',
-    'Git Diff:',
-    '```diff',
-    params.gitDiff || '(empty diff)',
-    '```',
+    includeInlineDiff
+      ? `Git Diff (small change, inlined):\n\`\`\`diff\n${params.gitDiff}\n\`\`\``
+      : 'Use Read, Glob, and Grep in this worktree to inspect the changed files directly (skip generated migration designer/snapshot boilerplate unless needed).',
     '',
     'Decide status: "approved" | "rejected" | "blocked" | "human_review_required".',
     'If verification failed or any acceptance criterion is unmet, you MUST reject and provide a concrete fixPrompt for Codex.',

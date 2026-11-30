@@ -147,12 +147,13 @@ export function validateAllowedFilesScope(
   for (const file of changedFiles) {
     const normalized = file.replace(/\\/g, '/').replace(/^\.\//, '');
     const matched = allowedFiles.some((rule) => {
-      const cleanRule = rule.replace(/\\/g, '/').replace(/^\.\//, '');
+      const cleanRule = rule
+        .replace(/\\/g, '/')
+        .replace(/^\.\//, '')
+        .replace(/\/\*\*$/, '/')
+        .replace(/\*+$/, '');
       if (cleanRule.endsWith('/')) {
         return normalized.startsWith(cleanRule);
-      }
-      if (cleanRule.endsWith('*')) {
-        return normalized.startsWith(cleanRule.slice(0, -1));
       }
       return normalized === cleanRule || normalized.startsWith(cleanRule + '/');
     });
