@@ -1259,7 +1259,11 @@ export function App() {
                               >
                                 <td><strong>{t.task_key}</strong></td>
                                 <td>{t.title}</td>
-                                <td><span className={statusBadgeClass(t.status)}>{t.status}</span></td>
+                                <td>
+                                  <span className={statusBadgeClass(t.status)}>
+                                    {t.awaiting_claude_cooldown ? 'WAITING REVIEW' : t.status}
+                                  </span>
+                                </td>
                                 <td className="muted">{(t.dependencies || []).join(', ') || '—'}</td>
                                 <td>{t.review_attempts}/{t.max_review_attempts || projectDetail.project.max_review_attempts}</td>
                                 <td className="muted">{t.branch_name || '—'}</td>

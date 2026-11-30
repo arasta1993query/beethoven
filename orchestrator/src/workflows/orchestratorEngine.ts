@@ -120,6 +120,7 @@ export interface TaskRow {
   commit_hash: string | null;
   lease_owner: string | null;
   lease_expires_at: string | null;
+  awaiting_claude_cooldown?: number | boolean | null;
   last_error: string | null;
   created_at: string;
 }
@@ -239,6 +240,7 @@ export class OrchestratorEngine {
     const activeRes = await query<TaskRow>(
       `SELECT * FROM tasks
        WHERE status IN ('IMPLEMENTING', 'VERIFYING', 'REVIEWING', 'FIXING', 'UPDATING_DOCUMENTATION', 'COMMITTING', 'PUSHING')
+         AND COALESCE(awaiting_claude_cooldown, 0) = 0
          AND (lease_expires_at IS NULL OR lease_expires_at < NOW() OR lease_owner <> $1)`,
       [this.instanceId],
     );
@@ -1259,16 +1261,20 @@ export class OrchestratorEngine {
       'COMMITTING',
       'PUSHING',
     ]);
-    const activeInFlightCount = allTasks.filter((t) => inFlightStatuses.has(t.status)).length;
+    const activeInFlightCount = allTasks.filter(
+      (t) => inFlightStatuses.has(t.status) && !t.awaiting_claude_cooldown,
+    ).length;
     let remainingSlots = Math.max(0, project.max_concurrent_workers - activeInFlightCount);
 
-    // 1. If Claude is available, prioritize resuming tasks parked in WAITING_FOR_REVIEW
+    // 1. If Claude is available, prioritize resuming tasks parked for Claude review (awaiting_claude_cooldown = 1)
     if (!claudeCoolingDown && remainingSlots > 0) {
-      const waitingReview = allTasks.filter((t) => t.status === 'WAITING_FOR_REVIEW');
+      const waitingReview = allTasks.filter(
+        (t) => t.status === 'REVIEWING' && Boolean(t.awaiting_claude_cooldown),
+      );
       for (const wt of waitingReview) {
         if (remainingSlots <= 0) break;
         if (this.runningTasks.has(wt.id)) continue;
-        const acquired = await this.acquireTaskLease(wt.id, 'WAITING_FOR_REVIEW');
+        const acquired = await this.acquireTaskLease(wt.id, 'REVIEWING');
         if (!acquired) continue;
 
         remainingSlots--;
@@ -1289,7 +1295,7 @@ export class OrchestratorEngine {
         allTasks.map((t) => ({
           id: t.id,
           taskKey: t.task_key,
-          status: t.status,
+          status: t.awaiting_claude_cooldown ? 'WAITING_FOR_REVIEW' : t.status,
           dependencies: Array.isArray(t.dependencies) ? t.dependencies : [],
           parallelizable: t.parallelizable,
           priority: t.priority,
@@ -1424,7 +1430,12 @@ export class OrchestratorEngine {
         ? priorApproved.changed_files
         : [];
       let codexSessionDbId: string | null = task.codex_session_id;
-      const resumeAtReview = task.status === 'WAITING_FOR_REVIEW';
+      const resumeAtReview = task.status === 'REVIEWING' && Boolean(task.awaiting_claude_cooldown);
+      if (resumeAtReview) {
+        await query(`UPDATE tasks SET awaiting_claude_cooldown = 0, updated_at = NOW() WHERE id = $1`, [
+          taskId,
+        ]);
+      }
 
       if (!priorApproved) {
         let codexExternalId: string | undefined;
@@ -1515,7 +1526,7 @@ export class OrchestratorEngine {
             [JSON.stringify(verification), taskId],
           );
 
-          // If Claude is currently cooling down (5-hour quota), park task in WAITING_FOR_REVIEW
+          // If Claude is currently cooling down (5-hour quota), park task in REVIEWING with awaiting_claude_cooldown = 1
           // so Codex is immediately freed to implement other tasks without waiting for Claude!
           const freshProjForReview = await this.getProject(projectId);
           if (freshProjForReview && this.isAgentCoolingDown(freshProjForReview, 'claude')) {
@@ -1523,8 +1534,12 @@ export class OrchestratorEngine {
               projectId,
               taskId,
               'VERIFYING',
-              'WAITING_FOR_REVIEW',
-              `Implementation & verification finished; waiting for Claude quota reset (${freshProjForReview.claude_cooldown_until})`,
+              'REVIEWING',
+              `Implementation & verification finished; parked for Claude quota reset (${freshProjForReview.claude_cooldown_until})`,
+            );
+            await query(
+              `UPDATE tasks SET awaiting_claude_cooldown = 1, updated_at = NOW() WHERE id = $1`,
+              [taskId],
             );
             return;
           }
@@ -2582,17 +2597,22 @@ export class OrchestratorEngine {
     }
 
     if (result.status === 'rate_limited' || result.status === 'auth_expired') {
-      const nextTaskState =
-        result.status === 'rate_limited' && agentType === 'claude' && fromState === 'REVIEWING'
-          ? 'WAITING_FOR_REVIEW'
-          : 'TASK_READY';
-      await this.transitionTask(
-        projectId,
-        taskId,
-        fromState,
-        nextTaskState,
-        `Paused ${agentType} due to ${result.status}`,
-      );
+      const parkForClaudeReview =
+        result.status === 'rate_limited' && agentType === 'claude' && fromState === 'REVIEWING';
+      if (parkForClaudeReview) {
+        await query(
+          `UPDATE tasks SET status = 'REVIEWING', awaiting_claude_cooldown = 1, updated_at = NOW() WHERE id = $1`,
+          [taskId],
+        );
+      } else {
+        await this.transitionTask(
+          projectId,
+          taskId,
+          fromState,
+          'TASK_READY',
+          `Paused ${agentType} due to ${result.status}`,
+        );
+      }
       await this.handleAgentInfrastructureFailure(projectId, taskId, agentType, result);
       return;
     }
