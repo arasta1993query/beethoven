@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import path from 'node:path';
 import { config } from '../config/env.js';
 import { redactSecrets, validateVerificationCommand } from './security.js';
 
@@ -32,7 +33,7 @@ export async function runVerificationCommands(params: {
     if (!command) continue;
 
     const policy = validateVerificationCommand(command, params.allowedPrefixes);
-    if (!policy.valid) {
+    if (!policy.valid || !policy.parsed) {
       results.push({
         command,
         passed: false,
@@ -46,8 +47,26 @@ export async function runVerificationCommands(params: {
       continue;
     }
 
-    const result = await executeSafeCommand(command, params.workingDir, timeoutMs);
-    results.push(result);
+    const baseDir = path.resolve(params.workingDir);
+    const effectiveCwd = policy.parsed.subdir
+      ? path.resolve(baseDir, policy.parsed.subdir)
+      : baseDir;
+    if (effectiveCwd !== baseDir && !effectiveCwd.startsWith(baseDir + path.sep)) {
+      results.push({
+        command,
+        passed: false,
+        exitCode: null,
+        stdout: '',
+        stderr: '',
+        durationMs: 0,
+        policyRejected: true,
+        error: `Resolved subdirectory escapes worktree: ${policy.parsed.subdir}`,
+      });
+      continue;
+    }
+
+    const result = await executeSafeCommand(policy.parsed.command, effectiveCwd, timeoutMs);
+    results.push({ ...result, command });
   }
 
   return {

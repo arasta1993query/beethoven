@@ -1,1 +1,1 @@
-{"root":["./src/App.tsx","./src/main.tsx","./src/api/client.ts","./src/components/TaskDetailModal.tsx"],"version":"5.9.3"}
+{"root":["./src/App.tsx","./src/main.tsx","./src/api/client.ts","./src/components/LiveActivityPanel.tsx","./src/components/TaskDetailModal.tsx"],"version":"5.9.3"}

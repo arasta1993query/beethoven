@@ -34,33 +34,74 @@ export function assertAllowedRepoPath(repoPath: string): string {
   return resolved;
 }
 
-export function validateVerificationCommand(
-  command: string,
-  allowedPrefixes: string[],
-): { valid: boolean; reason?: string } {
-  const trimmed = command.trim();
+export interface ParsedVerificationCommand {
+  subdir?: string;
+  command: string;
+}
+
+/**
+ * Safely parses an optional leading `cd <safe-relative-dir> && <command>` prefix
+ * for monorepos (e.g. `cd backend && dotnet build -warnaserror`) without allowing
+ * arbitrary shell chaining or path traversal.
+ */
+export function parseVerificationCommand(raw: string): {
+  valid: boolean;
+  parsed?: ParsedVerificationCommand;
+  reason?: string;
+} {
+  const trimmed = raw.trim();
   if (!trimmed) {
     return { valid: false, reason: 'Empty command' };
   }
+
+  let subdir: string | undefined;
+  let actualCommand = trimmed;
+
+  const cdMatch = trimmed.match(/^cd\s+([A-Za-z0-9._/-]+)\s*&&\s*(.+)$/);
+  if (cdMatch) {
+    const dir = cdMatch[1];
+    if (path.isAbsolute(dir) || dir.split('/').includes('..')) {
+      return {
+        valid: false,
+        reason: `Unsafe directory in cd prefix (must be relative without '..'): ${dir}`,
+      };
+    }
+    subdir = dir;
+    actualCommand = cdMatch[2].trim();
+  }
+
   for (const pattern of FORBIDDEN_SHELL_PATTERNS) {
-    if (pattern.test(trimmed)) {
+    if (pattern.test(actualCommand)) {
       return {
         valid: false,
         reason: `Command contains forbidden shell operator or unsafe pattern: ${trimmed}`,
       };
     }
   }
+
+  return { valid: true, parsed: { subdir, command: actualCommand } };
+}
+
+export function validateVerificationCommand(
+  command: string,
+  allowedPrefixes: string[],
+): { valid: boolean; reason?: string; parsed?: ParsedVerificationCommand } {
+  const parsedRes = parseVerificationCommand(command);
+  if (!parsedRes.valid || !parsedRes.parsed) {
+    return { valid: false, reason: parsedRes.reason };
+  }
+  const actual = parsedRes.parsed.command;
   const hasAllowedPrefix = allowedPrefixes.some((prefix) => {
     const normalized = prefix.trim();
-    return trimmed === normalized || trimmed.startsWith(prefix);
+    return actual === normalized || actual.startsWith(prefix);
   });
   if (!hasAllowedPrefix) {
     return {
       valid: false,
-      reason: `Command "${trimmed}" does not match project allowed command prefixes (${allowedPrefixes.join(', ')})`,
+      reason: `Command "${actual}" does not match project allowed command prefixes (${allowedPrefixes.join(', ')})`,
     };
   }
-  return { valid: true };
+  return { valid: true, parsed: parsedRes.parsed };
 }
 
 export function validateAllowedFilesScope(

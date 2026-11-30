@@ -284,7 +284,7 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
         verification_commands, allowed_command_prefixes, git_policy, docs_paths
       ) VALUES (
         $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,
-        COALESCE($13::jsonb, '["npm ","pnpm ","yarn ","node ","npx ","dotnet ","pytest","python3 ","go test","cargo ","make "]'::jsonb),
+        COALESCE($13::jsonb, '["npm ","pnpm ","yarn ","node ","npx ","dotnet ","flutter ","dart ","pytest","python3 ","go test","cargo ","make "]'::jsonb),
         COALESCE($14::jsonb, '{"autoCommit":true,"autoPush":true,"featureBranchPrefix":"task/","commitConvention":"conventional","mergeStrategy":"no-ff","allowMainPush":false,"requireHumanApprovalForMerge":false}'::jsonb),
         COALESCE($15::jsonb, '["docs/","CLAUDE.md","AGENTS.md","README.md"]'::jsonb)
       ) RETURNING *`,
