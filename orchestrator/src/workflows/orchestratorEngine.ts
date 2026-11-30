@@ -1552,60 +1552,13 @@ export class OrchestratorEngine {
         break;
       }
 
-      // 4. UPDATING_DOCUMENTATION (Claude)
+      // 4. COMMITTING & INTEGRATING CODE INTO DEV BRANCH FIRST (prevents parallel docs merge conflicts!)
       await this.transitionTask(
         projectId,
         taskId,
         'REVIEWING',
-        'UPDATING_DOCUMENTATION',
-        'Updating project documentation after approval',
-      );
-      await this.runClaudeDocsUpdate({
-        project,
-        task: (await this.getTask(taskId))!,
-        worktreePath,
-        changedFiles: lastChangedFiles,
-        reviewSummary: approvedReviewSummary,
-      });
-
-      // Final verification after documentation update
-      const finalCommands =
-        task.verification_commands.length > 0
-          ? task.verification_commands
-          : project.verification_commands;
-      if (finalCommands.length > 0) {
-        const finalVerif = await runVerificationCommands({
-          workingDir: worktreePath,
-          commands: finalCommands,
-          allowedPrefixes: project.allowed_command_prefixes,
-        });
-        if (!finalVerif.allPassed) {
-          await this.transitionTask(
-            projectId,
-            taskId,
-            'UPDATING_DOCUMENTATION',
-            'AWAITING_HUMAN',
-            'Final verification failed after documentation update',
-          );
-          await this.createApprovalGate({
-            projectId,
-            taskId,
-            gateType: 'human_intervention',
-            title: `Final verification failed for ${task.task_key}`,
-            description: 'Verification failed after documentation update.',
-            payload: { results: finalVerif.results },
-          });
-          return;
-        }
-      }
-
-      // 5. COMMITTING & INTEGRATING INTO DEV BRANCH
-      await this.transitionTask(
-        projectId,
-        taskId,
-        'UPDATING_DOCUMENTATION',
         'COMMITTING',
-        'Committing and integrating approved changes',
+        'Committing and integrating approved code changes',
       );
 
       const commitMsg =
@@ -1646,7 +1599,35 @@ export class OrchestratorEngine {
         return;
       }
 
+      // 5. UPDATING_DOCUMENTATION (Claude) sequentially on dev_branch under repo lock
+      await this.transitionTask(
+        projectId,
+        taskId,
+        'COMMITTING',
+        'UPDATING_DOCUMENTATION',
+        'Updating project documentation on development branch after integration',
+      );
+      await gitService.withRepoLock(project.repo_path, async () => {
+        await this.runClaudeDocsUpdate({
+          project,
+          task: (await this.getTask(taskId))!,
+          worktreePath: project.repo_path,
+          changedFiles: lastChangedFiles,
+          reviewSummary: approvedReviewSummary,
+        });
+        if (gitPolicy.autoCommit) {
+          await gitService.commitWorktreeChanges(
+            project.repo_path,
+            `docs(${task.task_key.toLowerCase()}): update project documentation`,
+          );
+        }
+      });
+
       // If dev_branch moved during parallel work, run post-merge integration tests
+      const finalCommands =
+        task.verification_commands.length > 0
+          ? task.verification_commands
+          : project.verification_commands;
       if (mergeRes.alteredReviewedCode && finalCommands.length > 0) {
         const postMergeVerif = await runVerificationCommands({
           workingDir: project.repo_path,
@@ -1657,7 +1638,7 @@ export class OrchestratorEngine {
           await this.transitionTask(
             projectId,
             taskId,
-            'COMMITTING',
+            'UPDATING_DOCUMENTATION',
             'AWAITING_HUMAN',
             'Post-merge integration tests failed on development branch',
           );
@@ -1673,14 +1654,20 @@ export class OrchestratorEngine {
         }
       }
 
-      const commitHash = mergeRes.commitHash || (await gitService.getHeadCommit(project.repo_path));
+      const commitHash = await gitService.getHeadCommit(project.repo_path);
       await query(`UPDATE tasks SET commit_hash = $1, updated_at = NOW() WHERE id = $2`, [
         commitHash,
         taskId,
       ]);
 
       // 6. PUSHING
-      await this.transitionTask(projectId, taskId, 'COMMITTING', 'PUSHING', 'Pushing approved changes');
+      await this.transitionTask(
+        projectId,
+        taskId,
+        'UPDATING_DOCUMENTATION',
+        'PUSHING',
+        'Pushing approved changes',
+      );
       if (gitPolicy.autoPush) {
         try {
           await gitService.pushBranch({

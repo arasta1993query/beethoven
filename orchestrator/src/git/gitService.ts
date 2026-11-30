@@ -318,7 +318,7 @@ export class GitService {
           alteredReviewedCode: devMovedSinceBranch,
         };
       } catch (err) {
-        // Detect conflicts and abort cleanly
+        // Detect conflicts
         let conflictFiles: string[] = [];
         try {
           const { stdout } = await this.git(safeRepo, ['diff', '--name-only', '--diff-filter=U']);
@@ -327,6 +327,52 @@ export class GitService {
           // ignore
         }
         await this.git(safeRepo, ['merge', '--abort']).catch(() => {});
+
+        // If conflicts are strictly in documentation/markdown files (common with parallel worktrees),
+        // auto-resolve using `-X ours` so code merges cleanly and post-merge docs update reconciles them.
+        const isDocsOnlyConflict =
+          conflictFiles.length > 0 &&
+          conflictFiles.every((f) => f.startsWith('docs/') || f.toLowerCase().endsWith('.md'));
+
+        if (isDocsOnlyConflict) {
+          try {
+            if (params.mergeStrategy === 'squash') {
+              await this.git(safeRepo, ['merge', '--squash', '-X', 'ours', params.taskBranch]);
+              await this.git(safeRepo, ['commit', '-m', params.commitMessage]);
+            } else {
+              await this.git(safeRepo, [
+                'merge',
+                '--no-ff',
+                '-X',
+                'ours',
+                '-m',
+                params.commitMessage,
+                params.taskBranch,
+              ]);
+            }
+            const commitHash = await this.getHeadCommit(safeRepo);
+            return {
+              merged: true,
+              conflict: false,
+              conflictFiles: [],
+              commitHash,
+              alteredReviewedCode: devMovedSinceBranch,
+            };
+          } catch (retryErr) {
+            await this.git(safeRepo, ['merge', '--abort']).catch(() => {});
+            if (prevBranch && prevBranch !== params.devBranch) {
+              await this.git(safeRepo, ['checkout', prevBranch]).catch(() => {});
+            }
+            return {
+              merged: false,
+              conflict: true,
+              conflictFiles,
+              alteredReviewedCode: false,
+              error: retryErr instanceof Error ? retryErr.message : String(retryErr),
+            };
+          }
+        }
+
         if (prevBranch && prevBranch !== params.devBranch) {
           await this.git(safeRepo, ['checkout', prevBranch]).catch(() => {});
         }
