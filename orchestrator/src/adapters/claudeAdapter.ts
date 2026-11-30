@@ -88,8 +88,15 @@ export class ClaudeCliAdapter implements IClaudeAdapter {
     const startedAt = Date.now();
     const timeoutMs = options.timeoutMs ?? config.agentTimeoutMs;
 
-    // Use stream-json + verbose so Claude emits live thinking & tool_use events in real time
-    const args: string[] = ['--print', '--output-format', 'stream-json', '--verbose'];
+    // Use stream-json + verbose + include-partial-messages so Claude emits live thinking,
+    // tool_use, and streaming JSON progress (including --json-schema StructuredOutput) in real time
+    const args: string[] = [
+      '--print',
+      '--output-format',
+      'stream-json',
+      '--verbose',
+      '--include-partial-messages',
+    ];
 
     if (options.resumeSessionId) {
       args.push('--resume', options.resumeSessionId);
@@ -148,10 +155,76 @@ export class ClaudeCliAdapter implements IClaudeAdapter {
         setTimeout(() => child.kill('SIGKILL'), 5_000).unref();
       }, timeoutMs);
 
+      let stdoutLineBuf = '';
+      let streamBytes = 0;
+      let streamKind: 'structured_json' | 'thinking' | 'text' = 'text';
+      let lastProgressEmitAt = 0;
+      let lastEmittedKind: string | null = null;
+
+      const handleStdoutLine = (rawLine: string) => {
+        const trimmed = rawLine.trim();
+        if (!trimmed) return;
+        if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+          try {
+            const parsed = JSON.parse(trimmed) as Record<string, any>;
+            if (parsed.type === 'stream_event') {
+              const ev = parsed.event;
+              if (ev?.type === 'content_block_start') {
+                const cbType = ev.content_block?.type;
+                if (cbType === 'thinking') streamKind = 'thinking';
+                else if (cbType === 'tool_use') streamKind = 'structured_json';
+                else if (cbType === 'text') streamKind = 'text';
+              } else if (ev?.type === 'content_block_delta') {
+                const delta = ev.delta || {};
+                let chunkStr = '';
+                if (delta.type === 'input_json_delta') {
+                  streamKind = 'structured_json';
+                  chunkStr = String(delta.partial_json || '');
+                } else if (delta.type === 'thinking_delta') {
+                  streamKind = 'thinking';
+                  chunkStr = String(delta.thinking || '');
+                } else if (delta.type === 'text_delta') {
+                  streamKind = 'text';
+                  chunkStr = String(delta.text || '');
+                }
+                if (chunkStr) {
+                  streamBytes += Buffer.byteLength(chunkStr, 'utf8');
+                }
+              }
+              const now = Date.now();
+              if (
+                streamBytes > 0 &&
+                (streamKind !== lastEmittedKind || now - lastProgressEmitAt >= 1500)
+              ) {
+                lastProgressEmitAt = now;
+                lastEmittedKind = streamKind;
+                options.onStdout?.(
+                  `${JSON.stringify({
+                    type: 'stream_progress',
+                    kind: streamKind,
+                    bytes: streamBytes,
+                  })}\n`,
+                );
+              }
+              return;
+            }
+          } catch {
+            // Fall through and treat as regular line
+          }
+        }
+        // Keep all non-partial lines (system, assistant, user, result) in stdout
+        stdout += `${rawLine}\n`;
+        options.onStdout?.(redactSecrets(`${rawLine}\n`));
+      };
+
       child.stdout.on('data', (chunk: Buffer) => {
-        const text = chunk.toString('utf8');
-        stdout += text;
-        options.onStdout?.(redactSecrets(text));
+        stdoutLineBuf += chunk.toString('utf8');
+        let nlIdx: number;
+        while ((nlIdx = stdoutLineBuf.indexOf('\n')) !== -1) {
+          const line = stdoutLineBuf.slice(0, nlIdx);
+          stdoutLineBuf = stdoutLineBuf.slice(nlIdx + 1);
+          handleStdoutLine(line);
+        }
       });
 
       child.stderr.on('data', (chunk: Buffer) => {
@@ -179,6 +252,10 @@ export class ClaudeCliAdapter implements IClaudeAdapter {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (stdoutLineBuf.trim()) {
+          handleStdoutLine(stdoutLineBuf);
+          stdoutLineBuf = '';
+        }
         const durationMs = Date.now() - startedAt;
         const cleanStdout = redactSecrets(stdout);
         const cleanStderr = redactSecrets(stderr);

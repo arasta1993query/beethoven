@@ -192,6 +192,25 @@ export function parseAgentLine(
   // --- Claude Code CLI --output-format stream-json events ---
   if (agent === 'claude') {
     const out: ActivityItem[] = [];
+    if (parsed.type === 'stream_progress') {
+      const kb = ((Number(parsed.bytes) || 0) / 1024).toFixed(1);
+      const kindLabel =
+        parsed.kind === 'structured_json'
+          ? `Generating structured JSON... (${kb} KB streamed)`
+          : parsed.kind === 'thinking'
+            ? `Claude is thinking... (${kb} KB streamed)`
+            : `Claude is writing response... (${kb} KB streamed)`;
+      out.push({
+        id: `${Date.now()}-${Math.random()}`,
+        itemKey: `claude-stream-${executionId}`,
+        timestamp,
+        agent,
+        kind: parsed.kind === 'thinking' ? 'thinking' : 'message',
+        status: 'running',
+        title: kindLabel,
+      });
+      return out;
+    }
     if (parsed.type === 'assistant' && parsed.message?.content) {
       const blocks = Array.isArray(parsed.message.content) ? parsed.message.content : [];
       for (const b of blocks) {
@@ -248,6 +267,7 @@ export function parseAgentLine(
     } else if (parsed.type === 'result') {
       out.push({
         id: `${Date.now()}-${Math.random()}`,
+        itemKey: `claude-stream-${executionId}`,
         timestamp,
         agent,
         kind: parsed.is_error ? 'error' : 'state',

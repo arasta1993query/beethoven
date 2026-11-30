@@ -71,6 +71,7 @@ export function App() {
   }, [activityItems]);
   const [busy, setBusy] = useState(false);
   const [runningMilestoneKey, setRunningMilestoneKey] = useState<string | null>(null);
+  const [execMilestoneTab, setExecMilestoneTab] = useState<string>('ACTIVE');
   const [bannerError, setBannerError] = useState('');
   const [bannerSuccess, setBannerSuccess] = useState('');
 
@@ -952,66 +953,181 @@ export function App() {
                 </div>
               </div>
 
-              <div className="card">
-                <h4>Tasks ({projectDetail.tasks.length})</h4>
-                <table>
-                  <thead>
-                    <tr>
-                      <th>ID</th>
-                      <th>Title</th>
-                      <th>Status</th>
-                      <th>Deps</th>
-                      <th>Reviews</th>
-                      <th>Worktree / Branch</th>
-                      <th>Commit</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {projectDetail.tasks.map((t: any) => (
-                      <tr
-                        key={t.id}
-                        style={{ cursor: 'pointer' }}
-                        onClick={() => setSelectedTaskId(t.id)}
-                      >
-                        <td><strong>{t.task_key}</strong></td>
-                        <td>{t.title}</td>
-                        <td><span className={statusBadgeClass(t.status)}>{t.status}</span></td>
-                        <td className="muted">{(t.dependencies || []).join(', ') || '—'}</td>
-                        <td>{t.review_attempts}/{t.max_review_attempts || projectDetail.project.max_review_attempts}</td>
-                        <td className="muted">{t.branch_name || '—'}</td>
-                        <td className="muted">{t.commit_hash ? t.commit_hash.slice(0, 8) : '—'}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              {(() => {
+                const allTasks: any[] = projectDetail.tasks || [];
+                const activeStatuses = new Set([
+                  'IMPLEMENTING',
+                  'VERIFYING',
+                  'REVIEWING',
+                  'FIXING',
+                  'UPDATING_DOCUMENTATION',
+                  'COMMITTING',
+                  'PUSHING',
+                  'READY',
+                  'QUEUED',
+                  'AWAITING_APPROVAL',
+                  'AWAITING_HUMAN',
+                  'FAILED',
+                ]);
+                const inFlightStatuses = new Set([
+                  'IMPLEMENTING',
+                  'VERIFYING',
+                  'REVIEWING',
+                  'FIXING',
+                  'UPDATING_DOCUMENTATION',
+                  'COMMITTING',
+                  'PUSHING',
+                ]);
+                const activeTasks = allTasks.filter((t) => activeStatuses.has(t.status));
+                const runningCount = allTasks.filter((t) => inFlightStatuses.has(t.status)).length;
 
-              {projectDetail.tasks.length > 0 && (
-                <div className="card">
-                  <h4>Task Dependency Graph</h4>
-                  <div className="row" style={{ alignItems: 'stretch' }}>
-                    {projectDetail.tasks.map((t: any) => (
-                      <div
-                        key={t.id}
-                        className="card"
-                        style={{ margin: 0, minWidth: 190, cursor: 'pointer', flex: '0 1 auto' }}
-                        onClick={() => setSelectedTaskId(t.id)}
-                      >
-                        <div className="row" style={{ justifyContent: 'space-between' }}>
-                          <strong>{t.task_key}</strong>
-                          <span className={statusBadgeClass(t.status)}>{t.status}</span>
-                        </div>
-                        <div style={{ fontSize: 12, marginTop: 4 }}>{t.title}</div>
-                        <div className="muted" style={{ marginTop: 4 }}>
-                          {(t.dependencies || []).length > 0
-                            ? `Depends on: ${(t.dependencies || []).join(', ')}`
-                            : 'Root task (no prerequisites)'}
+                // Preserve roadmap milestone order, then append any extra milestone keys found on tasks
+                const orderedMilestoneKeys: string[] = [];
+                const seenMs = new Set<string>();
+                for (const m of projectDetail.milestones || []) {
+                  if (m.milestone_key && allTasks.some((t) => (t.milestone || 'General') === m.milestone_key)) {
+                    orderedMilestoneKeys.push(m.milestone_key);
+                    seenMs.add(m.milestone_key);
+                  }
+                }
+                for (const t of allTasks) {
+                  const key = t.milestone || 'General';
+                  if (!seenMs.has(key)) {
+                    orderedMilestoneKeys.push(key);
+                    seenMs.add(key);
+                  }
+                }
+
+                const effectiveTab =
+                  execMilestoneTab === 'ACTIVE' ||
+                  execMilestoneTab === 'ALL' ||
+                  orderedMilestoneKeys.includes(execMilestoneTab)
+                    ? execMilestoneTab
+                    : 'ACTIVE';
+
+                const filteredTasks =
+                  effectiveTab === 'ACTIVE'
+                    ? activeTasks
+                    : effectiveTab === 'ALL'
+                      ? allTasks
+                      : allTasks.filter((t) => (t.milestone || 'General') === effectiveTab);
+
+                return (
+                  <>
+                    <div className="card">
+                      <div className="row" style={{ justifyContent: 'space-between', marginBottom: 10 }}>
+                        <h4 style={{ margin: 0 }}>
+                          Tasks ({filteredTasks.length}
+                          {effectiveTab !== 'ALL' ? ` of ${allTasks.length}` : ''})
+                        </h4>
+                        <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                          <button
+                            className={effectiveTab === 'ACTIVE' ? 'primary' : ''}
+                            onClick={() => setExecMilestoneTab('ACTIVE')}
+                          >
+                            {runningCount > 0 && <span className="spinner" />}
+                            Active ({activeTasks.length})
+                          </button>
+                          {orderedMilestoneKeys.map((mKey) => {
+                            const mTasks = allTasks.filter((t) => (t.milestone || 'General') === mKey);
+                            const mDone = mTasks.filter((t) => t.status === 'COMPLETED').length;
+                            const mAllDone = mTasks.length > 0 && mDone === mTasks.length;
+                            const mRunning = mTasks.some((t) => inFlightStatuses.has(t.status));
+                            return (
+                              <button
+                                key={mKey}
+                                className={effectiveTab === mKey ? 'primary' : ''}
+                                onClick={() => setExecMilestoneTab(mKey)}
+                              >
+                                {mRunning && <span className="spinner" />}
+                                {mKey} ({mDone}/{mTasks.length}
+                                {mAllDone ? ' ✓' : ''})
+                              </button>
+                            );
+                          })}
+                          <button
+                            className={effectiveTab === 'ALL' ? 'primary' : ''}
+                            onClick={() => setExecMilestoneTab('ALL')}
+                          >
+                            All ({allTasks.length})
+                          </button>
                         </div>
                       </div>
-                    ))}
-                  </div>
-                </div>
-              )}
+
+                      {filteredTasks.length === 0 ? (
+                        <p className="muted" style={{ margin: '8px 0' }}>
+                          {effectiveTab === 'ACTIVE'
+                            ? 'No active tasks right now. Select a milestone tab above to inspect completed tasks.'
+                            : `No tasks in ${effectiveTab}.`}
+                        </p>
+                      ) : (
+                        <table>
+                          <thead>
+                            <tr>
+                              <th>ID</th>
+                              <th>Title</th>
+                              <th>Status</th>
+                              <th>Deps</th>
+                              <th>Reviews</th>
+                              <th>Worktree / Branch</th>
+                              <th>Commit</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {filteredTasks.map((t: any) => (
+                              <tr
+                                key={t.id}
+                                style={{ cursor: 'pointer' }}
+                                onClick={() => setSelectedTaskId(t.id)}
+                              >
+                                <td><strong>{t.task_key}</strong></td>
+                                <td>{t.title}</td>
+                                <td><span className={statusBadgeClass(t.status)}>{t.status}</span></td>
+                                <td className="muted">{(t.dependencies || []).join(', ') || '—'}</td>
+                                <td>{t.review_attempts}/{t.max_review_attempts || projectDetail.project.max_review_attempts}</td>
+                                <td className="muted">{t.branch_name || '—'}</td>
+                                <td className="muted">{t.commit_hash ? t.commit_hash.slice(0, 8) : '—'}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
+                    </div>
+
+                    {filteredTasks.length > 0 && (
+                      <div className="card">
+                        <h4>
+                          Task Dependency Graph{' '}
+                          <span className="muted" style={{ fontWeight: 400, fontSize: 12 }}>
+                            ({effectiveTab === 'ACTIVE' ? 'Active Tasks' : effectiveTab === 'ALL' ? 'All Milestones' : effectiveTab})
+                          </span>
+                        </h4>
+                        <div className="row" style={{ alignItems: 'stretch' }}>
+                          {filteredTasks.map((t: any) => (
+                            <div
+                              key={t.id}
+                              className="card"
+                              style={{ margin: 0, minWidth: 190, cursor: 'pointer', flex: '0 1 auto' }}
+                              onClick={() => setSelectedTaskId(t.id)}
+                            >
+                              <div className="row" style={{ justifyContent: 'space-between' }}>
+                                <strong>{t.task_key}</strong>
+                                <span className={statusBadgeClass(t.status)}>{t.status}</span>
+                              </div>
+                              <div style={{ fontSize: 12, marginTop: 4 }}>{t.title}</div>
+                              <div className="muted" style={{ marginTop: 4 }}>
+                                {(t.dependencies || []).length > 0
+                                  ? `Depends on: ${(t.dependencies || []).join(', ')}`
+                                  : 'Root task (no prerequisites)'}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
 
               <div className="grid-2">
                 <div className="card">
