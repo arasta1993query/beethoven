@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { apiFetch, connectLiveSocket, getToken, setToken } from './api/client';
+import {
+  type ActivityItem,
+  LiveActivityPanel,
+  parseAgentChunk,
+} from './components/LiveActivityPanel';
 import { TaskDetailModal } from './components/TaskDetailModal';
 
 function statusBadgeClass(status: string): string {
@@ -36,6 +41,8 @@ export function App() {
   const [tab, setTab] = useState<'roadmap' | 'execution' | 'refinement' | 'settings' | 'approvals' | 'notifications' | 'new'>('roadmap');
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [liveLogs, setLiveLogs] = useState<string[]>([]);
+  const [activityItems, setActivityItems] = useState<ActivityItem[]>([]);
+  const [activityOpen, setActivityOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [runningMilestoneKey, setRunningMilestoneKey] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState('');
@@ -136,13 +143,37 @@ export function App() {
     }, 5000);
 
     const ws = connectLiveSocket((evt) => {
+      const ts = (evt.timestamp as string) || new Date().toISOString();
       if (evt.type === 'agent.output') {
-        const payload = evt.payload as { agentType?: string; chunk?: string };
-        setLiveLogs((prev) => [...prev.slice(-150), `[${payload.agentType}] ${payload.chunk || ''}`]);
+        const payload = evt.payload as { agentType?: 'claude' | 'codex'; chunk?: string };
+        const agent = payload.agentType || 'claude';
+        setLiveLogs((prev) => [...prev.slice(-150), `[${agent}] ${payload.chunk || ''}`]);
+        const parsedItems = parseAgentChunk(agent, payload.chunk || '', ts);
+        if (parsedItems.length > 0) {
+          setActivityItems((prev) => [...prev.slice(-200), ...parsedItems]);
+        }
       } else {
         setLiveLogs((prev) => [
           ...prev.slice(-150),
           `[${evt.type}] ${JSON.stringify(evt.payload)}`,
+        ]);
+        const p = (evt.payload || {}) as Record<string, unknown>;
+        setActivityItems((prev) => [
+          ...prev.slice(-200),
+          {
+            id: `${Date.now()}-${Math.random()}`,
+            timestamp: ts,
+            agent: (p.agentType as 'claude' | 'codex') || 'system',
+            kind: 'state',
+            title:
+              evt.type === 'task.state'
+                ? `Task ${p.fromState || ''} → ${p.toState}: ${p.reason || ''}`
+                : evt.type === 'agent.started'
+                  ? `${String(p.agentType || 'agent').toUpperCase()} started (${p.phase})`
+                  : evt.type === 'agent.finished'
+                    ? `${String(p.agentType || 'agent').toUpperCase()} finished (${p.status}, ${Math.round(Number(p.durationMs || 0) / 1000)}s)`
+                    : String(evt.type),
+          },
         ]);
         void refreshAll();
         if (selectedProjectId) void refreshProject(selectedProjectId);
@@ -251,6 +282,13 @@ export function App() {
           <span className={agentsHealth?.codex?.authenticated ? 'badge ok' : 'badge err'}>
             Codex: {agentsHealth?.codex?.authenticated ? 'Ready' : 'Auth Needed'}
           </span>
+          <button
+            className={(agentsHealth?.activeProcesses?.length || 0) > 0 ? 'primary' : ''}
+            onClick={() => setActivityOpen((v) => !v)}
+          >
+            {(agentsHealth?.activeProcesses?.length || 0) > 0 && <span className="spinner" />}
+            Live Activity ({agentsHealth?.activeProcesses?.length || 0})
+          </button>
           <button onClick={() => setTab('approvals')}>
             Approvals ({pendingApprovalsCount})
           </button>
@@ -1250,6 +1288,14 @@ export function App() {
           )}
         </main>
       </div>
+
+      <LiveActivityPanel
+        open={activityOpen}
+        onClose={() => setActivityOpen(false)}
+        items={activityItems}
+        activeProcesses={agentsHealth?.activeProcesses || []}
+        onClear={() => setActivityItems([])}
+      />
 
       {selectedTaskId && (
         <TaskDetailModal

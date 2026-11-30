@@ -88,7 +88,8 @@ export class ClaudeCliAdapter implements IClaudeAdapter {
     const startedAt = Date.now();
     const timeoutMs = options.timeoutMs ?? config.agentTimeoutMs;
 
-    const args: string[] = ['--print', '--output-format', 'json'];
+    // Use stream-json + verbose so Claude emits live thinking & tool_use events in real time
+    const args: string[] = ['--print', '--output-format', 'stream-json', '--verbose'];
 
     if (options.resumeSessionId) {
       args.push('--resume', options.resumeSessionId);
@@ -202,20 +203,21 @@ export class ClaudeCliAdapter implements IClaudeAdapter {
           return;
         }
 
-        // Parse Claude JSON output envelope
+        // Parse Claude JSON / stream-json output envelope (prefer the final type==="result" line)
         let parsedEnvelope: Record<string, unknown> | undefined;
-        try {
-          parsedEnvelope = JSON.parse(stdout.trim()) as Record<string, unknown>;
-        } catch {
-          // Try last JSON line if stdout has leading noise
-          const lines = stdout.trim().split('\n').reverse();
-          for (const line of lines) {
-            try {
-              parsedEnvelope = JSON.parse(line) as Record<string, unknown>;
+        const lines = stdout.trim().split('\n').reverse();
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          try {
+            const obj = JSON.parse(trimmed) as Record<string, unknown>;
+            if (obj.type === 'result') {
+              parsedEnvelope = obj;
               break;
-            } catch {
-              // continue
             }
+            if (!parsedEnvelope) parsedEnvelope = obj;
+          } catch {
+            // continue
           }
         }
 
