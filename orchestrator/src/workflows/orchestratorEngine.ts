@@ -766,63 +766,93 @@ export class OrchestratorEngine {
         [label, projectId],
       );
 
-      const planningSessionId = crypto.randomUUID();
-      const sessIns = await query<{ id: string }>(
-        `INSERT INTO agent_sessions (project_id, agent_type, role, external_session_id, working_dir, status)
-         VALUES ($1, 'claude', 'planning', $2, $3, 'active') RETURNING id`,
-        [projectId, planningSessionId, project.repo_path],
+      // Check if we already have a cached succeeded planning execution for these target milestone(s)
+      // so retries after validation/config fixes reuse the saved plan instantly without re-running Claude!
+      let plan: ReturnType<typeof PlanOutputSchema.parse> | null = null;
+      const targetKeys = new Set(targets.map((t) => t.milestone_key));
+      const existingTaskKeySet = new Set(existingTasksRes.rows.map((r) => r.task_key));
+      const cachedRes = await query<{ id: string; parsed_output: unknown }>(
+        `SELECT id, parsed_output FROM agent_executions
+         WHERE project_id = $1 AND phase = 'planning' AND status = 'succeeded' AND parsed_output IS NOT NULL
+         ORDER BY started_at DESC LIMIT 5`,
+        [projectId],
       );
-      const dbSessionId = sessIns.rows[0].id;
-
-      const prompt = buildMultiMilestonePlanningPrompt({
-        projectName: project.name,
-        targetMilestones: targets.map((m) => ({
-          milestoneKey: m.milestone_key,
-          title: m.title,
-          description: m.description,
-          estimatedScope: m.estimated_scope || [],
-        })),
-        docsPaths: project.docs_paths,
-        existingTaskKeys: existingTasksRes.rows.map((r) => r.task_key),
-        maxConcurrentWorkers: project.max_concurrent_workers,
-      });
-
-      const result = await this.runTrackedAgent({
-        projectId,
-        taskId: null,
-        sessionId: dbSessionId,
-        agentType: 'claude',
-        phase: 'planning',
-        workingDir: project.repo_path,
-        prompt,
-        model: project.claude_model,
-        systemPrompt: CLAUDE_ARCHITECT_SYSTEM_PROMPT,
-        externalSessionId: planningSessionId,
-        jsonSchema: PLAN_JSON_SCHEMA,
-        readOnly: true,
-      });
-
-      await query(`UPDATE agent_sessions SET status = 'completed', updated_at = NOW() WHERE id = $1`, [
-        dbSessionId,
-      ]);
-
-      if (result.status !== 'succeeded') {
-        await query(`UPDATE projects SET status = 'PAUSED', updated_at = NOW() WHERE id = $1`, [
-          projectId,
-        ]);
-        await this.handleAgentInfrastructureFailure(projectId, null, 'claude', result);
-        throw new Error(result.errorMessage || `Milestone planning failed (${result.status})`);
+      for (const row of cachedRes.rows) {
+        const candidate = PlanOutputSchema.safeParse(row.parsed_output);
+        if (!candidate.success) continue;
+        const c = candidate.data;
+        const matchesTarget =
+          targetKeys.has(c.milestone) ||
+          c.tasks.some((t) => t.milestoneKey && targetKeys.has(t.milestoneKey));
+        const hasDuplicateKeys = c.tasks.some((t) => existingTaskKeySet.has(t.taskId));
+        if (matchesTarget && !hasDuplicateKeys) {
+          plan = c;
+          logger.info(
+            { projectId, label, cachedExecutionId: row.id, taskCount: c.tasks.length },
+            'Reusing cached Claude plan without re-running planning',
+          );
+          break;
+        }
       }
 
-      const parsed = PlanOutputSchema.safeParse(result.structuredOutput);
-      if (!parsed.success) {
-        await query(`UPDATE projects SET status = 'PAUSED', updated_at = NOW() WHERE id = $1`, [
-          projectId,
-        ]);
-        throw new Error(`Invalid plan output from Claude: ${parsed.error.message}`);
-      }
+      if (!plan) {
+        const planningSessionId = crypto.randomUUID();
+        const sessIns = await query<{ id: string }>(
+          `INSERT INTO agent_sessions (project_id, agent_type, role, external_session_id, working_dir, status)
+           VALUES ($1, 'claude', 'planning', $2, $3, 'active') RETURNING id`,
+          [projectId, planningSessionId, project.repo_path],
+        );
+        const dbSessionId = sessIns.rows[0].id;
 
-      const plan = parsed.data;
+        const prompt = buildMultiMilestonePlanningPrompt({
+          projectName: project.name,
+          targetMilestones: targets.map((m) => ({
+            milestoneKey: m.milestone_key,
+            title: m.title,
+            description: m.description,
+            estimatedScope: m.estimated_scope || [],
+          })),
+          docsPaths: project.docs_paths,
+          existingTaskKeys: existingTasksRes.rows.map((r) => r.task_key),
+          maxConcurrentWorkers: project.max_concurrent_workers,
+        });
+
+        const result = await this.runTrackedAgent({
+          projectId,
+          taskId: null,
+          sessionId: dbSessionId,
+          agentType: 'claude',
+          phase: 'planning',
+          workingDir: project.repo_path,
+          prompt,
+          model: project.claude_model,
+          systemPrompt: CLAUDE_ARCHITECT_SYSTEM_PROMPT,
+          externalSessionId: planningSessionId,
+          jsonSchema: PLAN_JSON_SCHEMA,
+          readOnly: true,
+        });
+
+        await query(`UPDATE agent_sessions SET status = 'completed', updated_at = NOW() WHERE id = $1`, [
+          dbSessionId,
+        ]);
+
+        if (result.status !== 'succeeded') {
+          await query(`UPDATE projects SET status = 'PAUSED', updated_at = NOW() WHERE id = $1`, [
+            projectId,
+          ]);
+          await this.handleAgentInfrastructureFailure(projectId, null, 'claude', result);
+          throw new Error(result.errorMessage || `Milestone planning failed (${result.status})`);
+        }
+
+        const parsed = PlanOutputSchema.safeParse(result.structuredOutput);
+        if (!parsed.success) {
+          await query(`UPDATE projects SET status = 'PAUSED', updated_at = NOW() WHERE id = $1`, [
+            projectId,
+          ]);
+          throw new Error(`Invalid plan output from Claude: ${parsed.error.message}`);
+        }
+        plan = parsed.data;
+      }
       const cycle = detectDependencyCycle(plan.tasks);
       if (cycle) {
         await query(`UPDATE projects SET status = 'PAUSED', updated_at = NOW() WHERE id = $1`, [
