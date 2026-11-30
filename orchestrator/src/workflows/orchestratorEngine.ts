@@ -1451,7 +1451,7 @@ export class OrchestratorEngine {
           // 2. IMPLEMENTING (Codex)
           await this.transitionTask(projectId, taskId, task.status, 'IMPLEMENTING', 'Assigned to Codex worker');
 
-          const implPrompt = buildCodexImplementationPrompt({
+          const baseImplPrompt = buildCodexImplementationPrompt({
             taskKey: task.task_key,
             title: task.title,
             description: task.description,
@@ -1463,6 +1463,14 @@ export class OrchestratorEngine {
                 ? task.verification_commands
                 : project.verification_commands,
           });
+          const implPrompt = codexExternalId
+            ? [
+                `RESUME NOTICE: Your previous Codex session (${codexExternalId}) was paused mid-task (e.g. quota cooldown or restart).`,
+                `All files you already wrote in this worktree are intact. Run \`git status\` / \`git diff --stat\` first, do NOT redo completed work, and continue directly from where you stopped until all acceptance criteria and verification commands pass.`,
+                '',
+                baseImplPrompt,
+              ].join('\n')
+            : baseImplPrompt;
 
           if (!codexSessionDbId) {
             const sessIns = await query<{ id: string }>(

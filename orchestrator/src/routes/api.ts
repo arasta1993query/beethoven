@@ -11,6 +11,7 @@ import {
   UpdateProjectSchema,
   UpdateTaskSchema,
 } from '../schemas/contracts.js';
+import { COUNCIL_ROLES, councilService } from '../services/councilService.js';
 import { readExecutionLogFile } from '../services/executionLogStore.js';
 import { processRegistry } from '../services/processRegistry.js';
 import { assertAllowedRepoPath, slugify } from '../services/security.js';
@@ -888,6 +889,80 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
     }
     await engine.skipTask(req.params.id, req.body?.reason || 'Skipped by user');
     res.json({ status: 'SKIPPED' });
+  });
+
+  // --- Multi-Agent Refinement Council ---
+  router.get('/council/roles', (_req, res) => {
+    res.json({ roles: COUNCIL_ROLES });
+  });
+
+  router.get('/projects/:id/council', async (req, res) => {
+    const sessions = await councilService.listSessions(req.params.id);
+    res.json({ sessions, roles: COUNCIL_ROLES });
+  });
+
+  router.post('/projects/:id/council', async (req, res) => {
+    const { title, topic, referenceUrls, referenceContext, selectedRoles } = req.body || {};
+    if (typeof topic !== 'string' || !topic.trim()) {
+      res.status(400).json({ error: 'topic (requirement brief) is required' });
+      return;
+    }
+    const session = await councilService.createAndStartSession({
+      projectId: req.params.id,
+      title: typeof title === 'string' ? title : undefined,
+      topic: topic.trim(),
+      referenceUrls: Array.isArray(referenceUrls) ? referenceUrls : [],
+      referenceContext: typeof referenceContext === 'string' ? referenceContext : '',
+      selectedRoles: Array.isArray(selectedRoles) ? selectedRoles : undefined,
+    });
+    res.status(201).json({ session });
+  });
+
+  router.get('/council/:id', async (req, res) => {
+    const detail = await councilService.getSessionDetail(req.params.id);
+    if (!detail) {
+      res.status(404).json({ error: 'Council session not found' });
+      return;
+    }
+    res.json(detail);
+  });
+
+  router.post('/council/:id/followup', async (req, res) => {
+    const { feedback, extraRoles, extraUrls } = req.body || {};
+    if (typeof feedback !== 'string' || !feedback.trim()) {
+      res.status(400).json({ error: 'feedback is required' });
+      return;
+    }
+    const session = await councilService.addFeedbackAndRunRound({
+      councilId: req.params.id,
+      feedback: feedback.trim(),
+      extraRoles: Array.isArray(extraRoles) ? extraRoles : [],
+      extraUrls: Array.isArray(extraUrls) ? extraUrls : [],
+    });
+    res.json({ session });
+  });
+
+  router.post('/council/:id/generate-docs', async (req, res) => {
+    const extraInstructions =
+      typeof req.body?.instructions === 'string' ? req.body.instructions.trim() : undefined;
+    const contribution = await councilService.generateDocsFromMinutes(
+      req.params.id,
+      extraInstructions,
+    );
+    res.json({ contribution });
+  });
+
+  router.post('/council/:id/to-roadmap', async (req, res) => {
+    const detail = await councilService.getSessionDetail(req.params.id);
+    if (!detail) {
+      res.status(404).json({ error: 'Council session not found' });
+      return;
+    }
+    const result = await engine.discoverRoadmap(detail.session.project_id);
+    await query(`UPDATE council_sessions SET status = 'planned', updated_at = NOW() WHERE id = $1`, [
+      req.params.id,
+    ]);
+    res.json({ status: 'planned', ...result });
   });
 
   // --- Sessions ---

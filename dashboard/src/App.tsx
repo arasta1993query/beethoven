@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { apiFetch, connectLiveSocket, getToken, setToken } from './api/client';
 import { AnalyticsPanel, type ProjectAnalytics } from './components/AnalyticsPanel';
+import { CouncilPanel } from './components/CouncilPanel';
 import {
   type ActivityItem,
   LiveActivityPanel,
@@ -72,6 +73,7 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const [runningMilestoneKey, setRunningMilestoneKey] = useState<string | null>(null);
   const [execMilestoneTab, setExecMilestoneTab] = useState<string>('ACTIVE');
+  const [refineMode, setRefineMode] = useState<'council' | 'solo'>('council');
   const [bannerError, setBannerError] = useState('');
   const [bannerSuccess, setBannerSuccess] = useState('');
 
@@ -1526,19 +1528,44 @@ export function App() {
 
           {tab === 'refinement' && projectDetail && (
             <div className="card">
-              <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+              <div className="row" style={{ justifyContent: 'space-between', marginBottom: 10 }}>
                 <div>
                   <h3 style={{ margin: 0 }}>
                     Refinement Studio — {projectDetail.project.name}
                   </h3>
                   <div className="muted">
-                    Pure Q&amp;A, architecture design, and documentation updates with Claude Code. Never writes feature code or triggers autonomous execution.
+                    Pure Q&amp;A, Multi-Agent Council debates, architecture design, and documentation updates. Never writes feature code.
                   </div>
                 </div>
-                <span className="badge ok">NO-CODE SAFE MODE</span>
+                <div className="row" style={{ gap: 6 }}>
+                  <button
+                    className={refineMode === 'council' ? 'primary' : ''}
+                    onClick={() => setRefineMode('council')}
+                  >
+                    Multi-Agent Council
+                  </button>
+                  <button
+                    className={refineMode === 'solo' ? 'primary' : ''}
+                    onClick={() => setRefineMode('solo')}
+                  >
+                    Solo Chat (Claude)
+                  </button>
+                  <span className="badge ok">NO-CODE SAFE MODE</span>
+                </div>
               </div>
 
-              <div className="row" style={{ marginBottom: 12, justifyContent: 'space-between' }}>
+              {refineMode === 'council' ? (
+                <CouncilPanel
+                  projectId={projectDetail.project.id}
+                  projectName={projectDetail.project.name}
+                  onRoadmapSynced={() => {
+                    if (selectedProjectId) void refreshProject(selectedProjectId);
+                    setTab('roadmap');
+                  }}
+                />
+              ) : (
+                <>
+                  <div className="row" style={{ marginBottom: 12, justifyContent: 'space-between' }}>
                 <label style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 13 }}>
                   <input
                     type="checkbox"
@@ -1635,6 +1662,8 @@ export function App() {
                   Generate Structured Plan
                 </button>
               </div>
+                </>
+              )}
             </div>
           )}
 
