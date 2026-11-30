@@ -116,6 +116,43 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
     });
   });
 
+  // Expose valid CLI model options for Claude Code and Codex dropdowns
+  router.get('/system/models', async (_req, res) => {
+    const claudeModels = [
+      { id: '', label: 'CLI Default (Recommended)' },
+      { id: 'sonnet', label: 'Claude Sonnet (latest alias)' },
+      { id: 'opus', label: 'Claude Opus (latest alias)' },
+      { id: 'haiku', label: 'Claude Haiku (latest alias)' },
+      { id: 'fable', label: 'Claude Fable (latest alias)' },
+    ];
+
+    const codexModels: Array<{ id: string; label: string }> = [
+      { id: '', label: 'CLI Default (Recommended)' },
+    ];
+    try {
+      const cachePath = path.join(process.env.HOME || '', '.codex', 'models_cache.json');
+      const raw = await fs.readFile(cachePath, 'utf8');
+      const parsed = JSON.parse(raw) as {
+        models?: Array<{ slug?: string; id?: string; display_name?: string; visibility?: string }>;
+      };
+      const list = Array.isArray(parsed.models) ? parsed.models : [];
+      for (const m of list) {
+        if (m.visibility && m.visibility !== 'list') continue;
+        const id = m.slug || m.id;
+        if (!id) continue;
+        codexModels.push({ id, label: `${m.display_name || id} (${id})` });
+      }
+    } catch {
+      // Fallback if Codex cache is absent
+      codexModels.push(
+        { id: 'gpt-5.3-codex', label: 'gpt-5.3-codex' },
+        { id: 'o3', label: 'o3' },
+      );
+    }
+
+    res.json({ claude: claudeModels, codex: codexModels });
+  });
+
   router.post('/system/recover', async (_req, res) => {
     const result = await engine.recoverInterruptedWork();
     res.json(result);
@@ -312,27 +349,34 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
       return;
     }
     const d = parsed.data;
+    const hasClaudeModel = Object.prototype.hasOwnProperty.call(req.body || {}, 'claudeModel');
+    const hasCodexModel = Object.prototype.hasOwnProperty.call(req.body || {}, 'codexModel');
+    const claudeModelVal = d.claudeModel ? d.claudeModel.trim() || null : null;
+    const codexModelVal = d.codexModel ? d.codexModel.trim() || null : null;
+
     const result = await query(
       `UPDATE projects SET
         name = COALESCE($1, name),
         description = COALESCE($2, description),
         dev_branch = COALESCE($3, dev_branch),
-        claude_model = COALESCE($4, claude_model),
-        codex_model = COALESCE($5, codex_model),
-        max_concurrent_workers = COALESCE($6, max_concurrent_workers),
-        max_review_attempts = COALESCE($7, max_review_attempts),
-        verification_commands = COALESCE($8::jsonb, verification_commands),
-        allowed_command_prefixes = COALESCE($9::jsonb, allowed_command_prefixes),
-        git_policy = COALESCE($10::jsonb, git_policy),
-        docs_paths = COALESCE($11::jsonb, docs_paths),
+        claude_model = CASE WHEN $4 = 1 THEN $5 ELSE claude_model END,
+        codex_model = CASE WHEN $6 = 1 THEN $7 ELSE codex_model END,
+        max_concurrent_workers = COALESCE($8, max_concurrent_workers),
+        max_review_attempts = COALESCE($9, max_review_attempts),
+        verification_commands = COALESCE($10::jsonb, verification_commands),
+        allowed_command_prefixes = COALESCE($11::jsonb, allowed_command_prefixes),
+        git_policy = COALESCE($12::jsonb, git_policy),
+        docs_paths = COALESCE($13::jsonb, docs_paths),
         updated_at = NOW()
-       WHERE id = $12 RETURNING *`,
+       WHERE id = $14 RETURNING *`,
       [
         d.name ?? null,
         d.description ?? null,
         d.devBranch ?? null,
-        d.claudeModel ?? null,
-        d.codexModel ?? null,
+        hasClaudeModel ? 1 : 0,
+        claudeModelVal,
+        hasCodexModel ? 1 : 0,
+        codexModelVal,
         d.maxConcurrentWorkers ?? null,
         d.maxReviewAttempts ?? null,
         d.verificationCommands ? JSON.stringify(d.verificationCommands) : null,

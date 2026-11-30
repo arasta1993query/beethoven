@@ -21,16 +21,37 @@ export function App() {
 
   const [agentsHealth, setAgentsHealth] = useState<any>(null);
   const [discoveredRepos, setDiscoveredRepos] = useState<any[]>([]);
+  const [modelOptions, setModelOptions] = useState<{
+    claude: Array<{ id: string; label: string }>;
+    codex: Array<{ id: string; label: string }>;
+  }>({
+    claude: [{ id: '', label: 'CLI Default (Recommended)' }],
+    codex: [{ id: '', label: 'CLI Default (Recommended)' }],
+  });
   const [projects, setProjects] = useState<any[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [projectDetail, setProjectDetail] = useState<any>(null);
   const [notifications, setNotifications] = useState<any[]>([]);
   const [approvals, setApprovals] = useState<any[]>([]);
-  const [tab, setTab] = useState<'execution' | 'refinement' | 'approvals' | 'notifications' | 'new'>('execution');
+  const [tab, setTab] = useState<'execution' | 'refinement' | 'settings' | 'approvals' | 'notifications' | 'new'>('execution');
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [liveLogs, setLiveLogs] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [bannerError, setBannerError] = useState('');
+  const [bannerSuccess, setBannerSuccess] = useState('');
+
+  // Edit existing project form state
+  const [editProj, setEditProj] = useState({
+    name: '',
+    devBranch: 'develop',
+    claudeModel: '',
+    codexModel: '',
+    verificationCommands: '',
+    maxConcurrentWorkers: 2,
+    maxReviewAttempts: 5,
+    autoCommit: true,
+    autoPush: true,
+  });
 
   // Refinement chat state
   const [chatInput, setChatInput] = useState('');
@@ -54,18 +75,23 @@ export function App() {
 
   async function refreshAll() {
     try {
-      const [h, p, a, n, d] = await Promise.all([
+      const [h, p, a, n, d, m] = await Promise.all([
         apiFetch<any>('/system/agents'),
         apiFetch<{ projects: any[] }>('/projects'),
         apiFetch<{ approvals: any[] }>('/approvals'),
         apiFetch<{ notifications: any[] }>('/notifications'),
         apiFetch<{ repos: any[] }>('/system/discover-repos').catch(() => ({ repos: [] })),
+        apiFetch<{ claude: any[]; codex: any[] }>('/system/models').catch(() => ({
+          claude: [{ id: '', label: 'CLI Default (Recommended)' }],
+          codex: [{ id: '', label: 'CLI Default (Recommended)' }],
+        })),
       ]);
       setAgentsHealth(h);
       setProjects(p.projects);
       setApprovals(a.approvals);
       setNotifications(n.notifications);
       setDiscoveredRepos(d.repos || []);
+      setModelOptions(m);
       if (!selectedProjectId && p.projects.length > 0) {
         setSelectedProjectId(p.projects[0].id);
       }
@@ -118,6 +144,23 @@ export function App() {
       void refreshProject(selectedProjectId);
     }
   }, [authed, selectedProjectId]);
+
+  useEffect(() => {
+    if (projectDetail?.project) {
+      const p = projectDetail.project;
+      setEditProj({
+        name: p.name || '',
+        devBranch: p.dev_branch || 'develop',
+        claudeModel: p.claude_model || '',
+        codexModel: p.codex_model || '',
+        verificationCommands: (p.verification_commands || []).join('\n'),
+        maxConcurrentWorkers: p.max_concurrent_workers ?? 2,
+        maxReviewAttempts: p.max_review_attempts ?? 5,
+        autoCommit: p.git_policy?.autoCommit ?? true,
+        autoPush: p.git_policy?.autoPush ?? true,
+      });
+    }
+  }, [projectDetail?.project?.id, projectDetail?.project?.updated_at]);
 
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
@@ -241,6 +284,11 @@ export function App() {
               <strong>Error:</strong> {bannerError}
             </div>
           )}
+          {bannerSuccess && (
+            <div className="card" style={{ borderColor: '#3fb950' }}>
+              {bannerSuccess}
+            </div>
+          )}
 
           <div className="tabs">
             <button
@@ -254,6 +302,13 @@ export function App() {
               onClick={() => setTab('refinement')}
             >
               Interactive Refinement
+            </button>
+            <button
+              className={tab === 'settings' ? 'active' : ''}
+              onClick={() => setTab('settings')}
+              disabled={!projectDetail}
+            >
+              Project Settings
             </button>
             <button
               className={tab === 'approvals' ? 'active' : ''}
@@ -353,20 +408,30 @@ export function App() {
                   />
                 </div>
                 <div className="field">
-                  <label>Claude Model (optional)</label>
-                  <input
+                  <label>Claude Model</label>
+                  <select
                     value={newProj.claudeModel}
                     onChange={(e) => setNewProj({ ...newProj, claudeModel: e.target.value })}
-                    placeholder="default"
-                  />
+                  >
+                    {modelOptions.claude.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
                 </div>
                 <div className="field">
-                  <label>Codex Model (optional)</label>
-                  <input
+                  <label>Codex Model</label>
+                  <select
                     value={newProj.codexModel}
                     onChange={(e) => setNewProj({ ...newProj, codexModel: e.target.value })}
-                    placeholder="default"
-                  />
+                  >
+                    {modelOptions.codex.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
                 </div>
                 <div className="field">
                   <label>Max Concurrent Codex Workers</label>
@@ -693,6 +758,167 @@ export function App() {
                   Generate Structured Plan
                 </button>
               </div>
+            </div>
+          )}
+
+          {tab === 'settings' && projectDetail && (
+            <div className="card" style={{ maxWidth: 720 }}>
+              <h3>Project Settings — {projectDetail.project.name}</h3>
+              <p className="muted">
+                Repo: <code>{projectDetail.project.repo_path}</code>
+              </p>
+              <div className="grid-2">
+                <div className="field">
+                  <label>Project Name</label>
+                  <input
+                    value={editProj.name}
+                    onChange={(e) => setEditProj({ ...editProj, name: e.target.value })}
+                  />
+                </div>
+                <div className="field">
+                  <label>Development Branch</label>
+                  <input
+                    value={editProj.devBranch}
+                    onChange={(e) => setEditProj({ ...editProj, devBranch: e.target.value })}
+                  />
+                </div>
+                <div className="field">
+                  <label>Claude Model</label>
+                  <select
+                    value={
+                      modelOptions.claude.some((m) => m.id === editProj.claudeModel)
+                        ? editProj.claudeModel
+                        : ''
+                    }
+                    onChange={(e) => setEditProj({ ...editProj, claudeModel: e.target.value })}
+                  >
+                    {modelOptions.claude.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+                  {editProj.claudeModel &&
+                    !modelOptions.claude.some((m) => m.id === editProj.claudeModel) && (
+                      <div className="muted" style={{ color: '#f85149', marginTop: 4 }}>
+                        Current saved value "{editProj.claudeModel}" is not in the standard list — click Save Settings to switch to the selected dropdown model.
+                      </div>
+                    )}
+                </div>
+                <div className="field">
+                  <label>Codex Model</label>
+                  <select
+                    value={
+                      modelOptions.codex.some((m) => m.id === editProj.codexModel)
+                        ? editProj.codexModel
+                        : ''
+                    }
+                    onChange={(e) => setEditProj({ ...editProj, codexModel: e.target.value })}
+                  >
+                    {modelOptions.codex.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+                  {editProj.codexModel &&
+                    !modelOptions.codex.some((m) => m.id === editProj.codexModel) && (
+                      <div className="muted" style={{ color: '#f85149', marginTop: 4 }}>
+                        Current saved value "{editProj.codexModel}" is not in the standard list — click Save Settings to switch to the selected dropdown model.
+                      </div>
+                    )}
+                </div>
+                <div className="field">
+                  <label>Verification Commands (one per line)</label>
+                  <textarea
+                    rows={3}
+                    value={editProj.verificationCommands}
+                    onChange={(e) =>
+                      setEditProj({ ...editProj, verificationCommands: e.target.value })
+                    }
+                  />
+                </div>
+                <div className="field">
+                  <label>Max Concurrent Codex Workers</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={16}
+                    value={editProj.maxConcurrentWorkers}
+                    onChange={(e) =>
+                      setEditProj({ ...editProj, maxConcurrentWorkers: Number(e.target.value) })
+                    }
+                  />
+                  <label style={{ marginTop: 8 }}>Max Review Attempts</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={20}
+                    value={editProj.maxReviewAttempts}
+                    onChange={(e) =>
+                      setEditProj({ ...editProj, maxReviewAttempts: Number(e.target.value) })
+                    }
+                  />
+                </div>
+              </div>
+              <div className="row" style={{ marginBottom: 12 }}>
+                <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                  <input
+                    type="checkbox"
+                    style={{ width: 'auto' }}
+                    checked={editProj.autoCommit}
+                    onChange={(e) => setEditProj({ ...editProj, autoCommit: e.target.checked })}
+                  />
+                  Auto Commit
+                </label>
+                <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                  <input
+                    type="checkbox"
+                    style={{ width: 'auto' }}
+                    checked={editProj.autoPush}
+                    onChange={(e) => setEditProj({ ...editProj, autoPush: e.target.checked })}
+                  />
+                  Auto Push
+                </label>
+              </div>
+              <button
+                className="primary"
+                disabled={busy}
+                onClick={() =>
+                  runAction(async () => {
+                    setBannerSuccess('');
+                    const safeClaude = modelOptions.claude.some((m) => m.id === editProj.claudeModel)
+                      ? editProj.claudeModel
+                      : '';
+                    const safeCodex = modelOptions.codex.some((m) => m.id === editProj.codexModel)
+                      ? editProj.codexModel
+                      : '';
+                    await apiFetch(`/projects/${projectDetail.project.id}`, {
+                      method: 'PATCH',
+                      body: JSON.stringify({
+                        name: editProj.name,
+                        devBranch: editProj.devBranch,
+                        claudeModel: safeClaude || null,
+                        codexModel: safeCodex || null,
+                        maxConcurrentWorkers: editProj.maxConcurrentWorkers,
+                        maxReviewAttempts: editProj.maxReviewAttempts,
+                        verificationCommands: editProj.verificationCommands
+                          .split('\n')
+                          .map((s) => s.trim())
+                          .filter(Boolean),
+                        gitPolicy: {
+                          ...(projectDetail.project.git_policy || {}),
+                          autoCommit: editProj.autoCommit,
+                          autoPush: editProj.autoPush,
+                        },
+                      }),
+                    });
+                    setBannerSuccess('Project settings saved.');
+                  })
+                }
+              >
+                Save Settings
+              </button>
             </div>
           )}
 
