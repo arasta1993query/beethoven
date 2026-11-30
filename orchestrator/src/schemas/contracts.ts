@@ -213,6 +213,7 @@ export const CreateProjectSchema = z.object({
   devBranch: z.string().min(1).max(100).optional().default('develop'),
   defaultBranch: z.string().min(1).max(100).optional().default('main'),
   claudeModel: z.string().max(100).optional().nullable(),
+  claudeDocsModel: z.string().max(100).optional().nullable(),
   codexModel: z.string().max(100).optional().nullable(),
   maxConcurrentWorkers: z.number().int().min(1).max(16).optional().default(2),
   maxReviewAttempts: z.number().int().min(1).max(20).optional().default(5),

@@ -11,6 +11,7 @@ import {
   UpdateProjectSchema,
   UpdateTaskSchema,
 } from '../schemas/contracts.js';
+import { readExecutionLogFile } from '../services/executionLogStore.js';
 import { processRegistry } from '../services/processRegistry.js';
 import { assertAllowedRepoPath, slugify } from '../services/security.js';
 import type { OrchestratorEngine } from '../workflows/orchestratorEngine.js';
@@ -280,13 +281,13 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
     const ins = await query(
       `INSERT INTO projects (
         name, slug, description, repo_path, worktree_root, dev_branch, default_branch,
-        claude_model, codex_model, max_concurrent_workers, max_review_attempts,
+        claude_model, claude_docs_model, codex_model, max_concurrent_workers, max_review_attempts,
         verification_commands, allowed_command_prefixes, git_policy, docs_paths
       ) VALUES (
-        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,
-        COALESCE($13::jsonb, '["npm ","pnpm ","yarn ","node ","npx ","dotnet ","flutter ","dart ","pytest","python3 ","go test","cargo ","make "]'::jsonb),
-        COALESCE($14::jsonb, '{"autoCommit":true,"autoPush":true,"featureBranchPrefix":"task/","commitConvention":"conventional","mergeStrategy":"no-ff","allowMainPush":false,"requireHumanApprovalForMerge":false}'::jsonb),
-        COALESCE($15::jsonb, '["docs/","CLAUDE.md","AGENTS.md","README.md"]'::jsonb)
+        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,
+        COALESCE($14::jsonb, '["npm ","pnpm ","yarn ","node ","npx ","dotnet ","flutter ","dart ","pytest","python3 ","go test","cargo ","make "]'::jsonb),
+        COALESCE($15::jsonb, '{"autoCommit":true,"autoPush":true,"featureBranchPrefix":"task/","commitConvention":"conventional","mergeStrategy":"no-ff","allowMainPush":false,"requireHumanApprovalForMerge":false}'::jsonb),
+        COALESCE($16::jsonb, '["docs/","CLAUDE.md","AGENTS.md","README.md"]'::jsonb)
       ) RETURNING *`,
       [
         input.name,
@@ -297,6 +298,7 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
         input.devBranch,
         input.defaultBranch,
         input.claudeModel ?? null,
+        input.claudeDocsModel ?? 'sonnet',
         input.codexModel ?? null,
         input.maxConcurrentWorkers,
         input.maxReviewAttempts,
@@ -354,7 +356,10 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
     }
     const [executions, reviews] = await Promise.all([
       query(
-        `SELECT e.*, t.task_key, t.title AS task_title
+        `SELECT e.id, e.project_id, e.task_id, e.session_id, e.agent_type, e.phase,
+                substr(e.prompt, 1, 600) AS prompt_preview, e.exit_code, e.status,
+                e.duration_ms, e.error_message, e.log_file_path, e.started_at, e.finished_at,
+                t.task_key, t.title AS task_title
          FROM agent_executions e
          LEFT JOIN tasks t ON t.id = e.task_id
          WHERE e.project_id = $1
@@ -363,7 +368,9 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
         [project.id],
       ),
       query(
-        `SELECT r.*, t.task_key, t.title AS task_title
+        `SELECT r.id, r.task_id, r.attempt_number, r.decision, r.summary, r.issues,
+                r.fix_prompt, r.requires_human_intervention, r.changed_files, r.created_at,
+                t.task_key, t.title AS task_title
          FROM task_reviews r
          JOIN tasks t ON t.id = r.task_id
          WHERE t.project_id = $1
@@ -375,6 +382,45 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
     res.json({ executions: executions.rows, reviews: reviews.rows });
   });
 
+  // Lazy-load full execution log (prompt, parsedOutput, rawStdout, rawStderr) from JSON file or legacy SQLite columns
+  router.get('/executions/:id/log', async (req, res) => {
+    const rowRes = await query<{
+      id: string;
+      log_file_path: string | null;
+      prompt: string;
+      parsed_output: unknown;
+      raw_stdout: string;
+      raw_stderr: string;
+      error_message: string | null;
+    }>(
+      `SELECT id, log_file_path, prompt, parsed_output, raw_stdout, raw_stderr, error_message
+       FROM agent_executions WHERE id = $1`,
+      [req.params.id],
+    );
+    const row = rowRes.rows[0];
+    if (!row) {
+      res.status(404).json({ error: 'Execution not found' });
+      return;
+    }
+    if (row.log_file_path) {
+      const fromFile = await readExecutionLogFile(row.log_file_path);
+      if (fromFile) {
+        res.json({ log: fromFile });
+        return;
+      }
+    }
+    res.json({
+      log: {
+        id: row.id,
+        prompt: row.prompt,
+        parsedOutput: row.parsed_output,
+        rawStdout: row.raw_stdout,
+        rawStderr: row.raw_stderr,
+        errorMessage: row.error_message,
+      },
+    });
+  });
+
   router.patch('/projects/:id', async (req, res) => {
     const parsed = UpdateProjectSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -383,8 +429,10 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
     }
     const d = parsed.data;
     const hasClaudeModel = Object.prototype.hasOwnProperty.call(req.body || {}, 'claudeModel');
+    const hasClaudeDocsModel = Object.prototype.hasOwnProperty.call(req.body || {}, 'claudeDocsModel');
     const hasCodexModel = Object.prototype.hasOwnProperty.call(req.body || {}, 'codexModel');
     const claudeModelVal = d.claudeModel ? d.claudeModel.trim() || null : null;
+    const claudeDocsModelVal = d.claudeDocsModel ? d.claudeDocsModel.trim() || null : null;
     const codexModelVal = d.codexModel ? d.codexModel.trim() || null : null;
 
     const result = await query(
@@ -393,21 +441,24 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
         description = COALESCE($2, description),
         dev_branch = COALESCE($3, dev_branch),
         claude_model = CASE WHEN $4 = 1 THEN $5 ELSE claude_model END,
-        codex_model = CASE WHEN $6 = 1 THEN $7 ELSE codex_model END,
-        max_concurrent_workers = COALESCE($8, max_concurrent_workers),
-        max_review_attempts = COALESCE($9, max_review_attempts),
-        verification_commands = COALESCE($10::jsonb, verification_commands),
-        allowed_command_prefixes = COALESCE($11::jsonb, allowed_command_prefixes),
-        git_policy = COALESCE($12::jsonb, git_policy),
-        docs_paths = COALESCE($13::jsonb, docs_paths),
+        claude_docs_model = CASE WHEN $6 = 1 THEN $7 ELSE claude_docs_model END,
+        codex_model = CASE WHEN $8 = 1 THEN $9 ELSE codex_model END,
+        max_concurrent_workers = COALESCE($10, max_concurrent_workers),
+        max_review_attempts = COALESCE($11, max_review_attempts),
+        verification_commands = COALESCE($12::jsonb, verification_commands),
+        allowed_command_prefixes = COALESCE($13::jsonb, allowed_command_prefixes),
+        git_policy = COALESCE($14::jsonb, git_policy),
+        docs_paths = COALESCE($15::jsonb, docs_paths),
         updated_at = NOW()
-       WHERE id = $14 RETURNING *`,
+       WHERE id = $16 RETURNING *`,
       [
         d.name ?? null,
         d.description ?? null,
         d.devBranch ?? null,
         hasClaudeModel ? 1 : 0,
         claudeModelVal,
+        hasClaudeDocsModel ? 1 : 0,
+        claudeDocsModelVal,
         hasCodexModel ? 1 : 0,
         codexModelVal,
         d.maxConcurrentWorkers ?? null,

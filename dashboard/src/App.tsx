@@ -44,6 +44,7 @@ export function App() {
     executions: [],
     reviews: [],
   });
+  const [loadedExecLogs, setLoadedExecLogs] = useState<Record<string, any>>({});
   const [logFilter, setLogFilter] = useState<'all' | 'claude' | 'codex' | 'reviews'>('all');
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [liveLogs, setLiveLogs] = useState<string[]>([]);
@@ -75,6 +76,7 @@ export function App() {
     name: '',
     devBranch: 'develop',
     claudeModel: '',
+    claudeDocsModel: 'sonnet',
     codexModel: '',
     verificationCommands: '',
     maxConcurrentWorkers: 2,
@@ -259,6 +261,7 @@ export function App() {
         name: p.name || '',
         devBranch: p.dev_branch || 'develop',
         claudeModel: p.claude_model || '',
+        claudeDocsModel: p.claude_docs_model || 'sonnet',
         codexModel: p.codex_model || '',
         verificationCommands: (p.verification_commands || []).join('\n'),
         maxConcurrentWorkers: p.max_concurrent_workers ?? 2,
@@ -1127,30 +1130,65 @@ export function App() {
                           <span className="muted">{new Date(ex.started_at).toLocaleString()}</span>
                         </div>
 
-                        <details>
-                          <summary>Prompt Sent to {ex.agent_type.toUpperCase()}</summary>
-                          <pre dir="auto">{ex.prompt}</pre>
-                        </details>
+                        <div className="row" style={{ marginTop: 6, gap: 8 }}>
+                          <button
+                            onClick={async () => {
+                              if (loadedExecLogs[ex.id]) return;
+                              const res = await apiFetch<{ log: any }>(`/executions/${ex.id}/log`);
+                              setLoadedExecLogs((prev) => ({ ...prev, [ex.id]: res.log }));
+                            }}
+                          >
+                            {loadedExecLogs[ex.id] ? 'Full Log Loaded ✓' : 'Load Full Prompt & Output (JSON)'}
+                          </button>
+                          {ex.log_file_path && (
+                            <span className="muted" style={{ fontSize: 11 }}>
+                              Stored in JSON file
+                            </span>
+                          )}
+                        </div>
 
-                        {ex.parsed_output && (
-                          <details style={{ marginTop: 6 }}>
-                            <summary>Structured Output</summary>
-                            <pre dir="auto">{JSON.stringify(ex.parsed_output, null, 2)}</pre>
-                          </details>
+                        {loadedExecLogs[ex.id] ? (
+                          <div style={{ marginTop: 8 }}>
+                            <details open>
+                              <summary>Full Prompt Sent to {ex.agent_type.toUpperCase()}</summary>
+                              <pre dir="auto">{loadedExecLogs[ex.id].prompt}</pre>
+                            </details>
+                            {loadedExecLogs[ex.id].parsedOutput && (
+                              <details style={{ marginTop: 6 }}>
+                                <summary>Structured Output</summary>
+                                <pre dir="auto">
+                                  {JSON.stringify(loadedExecLogs[ex.id].parsedOutput, null, 2)}
+                                </pre>
+                              </details>
+                            )}
+                            {(loadedExecLogs[ex.id].rawStdout || loadedExecLogs[ex.id].rawStderr) && (
+                              <details style={{ marginTop: 6 }}>
+                                <summary>Raw Output / Stderr</summary>
+                                {loadedExecLogs[ex.id].rawStdout && (
+                                  <pre dir="auto">
+                                    {String(loadedExecLogs[ex.id].rawStdout).slice(-12000)}
+                                  </pre>
+                                )}
+                                {loadedExecLogs[ex.id].rawStderr && (
+                                  <pre dir="auto">
+                                    {String(loadedExecLogs[ex.id].rawStderr).slice(-4000)}
+                                  </pre>
+                                )}
+                              </details>
+                            )}
+                          </div>
+                        ) : (
+                          ex.prompt_preview && (
+                            <pre dir="auto" style={{ marginTop: 6, maxHeight: 110, fontSize: 11 }}>
+                              {ex.prompt_preview}
+                            </pre>
+                          )
                         )}
 
                         {ex.error_message && (
                           <div style={{ color: '#f85149', fontSize: 12, marginTop: 6 }}>
                             Error: {ex.error_message}
                           </div>
-                        )}
-
-                        {(ex.raw_stdout || ex.raw_stderr) && (
-                          <details style={{ marginTop: 6 }}>
-                            <summary>Raw Output / Stderr</summary>
-                            {ex.raw_stdout && <pre dir="auto">{ex.raw_stdout.slice(-8000)}</pre>}
-                            {ex.raw_stderr && <pre dir="auto">{ex.raw_stderr.slice(-4000)}</pre>}
-                          </details>
                         )}
                       </div>
                     );
@@ -1272,7 +1310,7 @@ export function App() {
                   />
                 </div>
                 <div className="field">
-                  <label>Claude Model</label>
+                  <label>Claude Model (Architect / Plan / Review)</label>
                   <select
                     value={
                       modelOptions.claude.some((m) => m.id === editProj.claudeModel)
@@ -1287,12 +1325,23 @@ export function App() {
                       </option>
                     ))}
                   </select>
-                  {editProj.claudeModel &&
-                    !modelOptions.claude.some((m) => m.id === editProj.claudeModel) && (
-                      <div className="muted" style={{ color: '#f85149', marginTop: 4 }}>
-                        Current saved value "{editProj.claudeModel}" is not in the standard list — click Save Settings to switch to the selected dropdown model.
-                      </div>
-                    )}
+                </div>
+                <div className="field">
+                  <label>Claude Docs Model (Documentation Updates — Sonnet recommended)</label>
+                  <select
+                    value={
+                      modelOptions.claude.some((m) => m.id === editProj.claudeDocsModel)
+                        ? editProj.claudeDocsModel
+                        : 'sonnet'
+                    }
+                    onChange={(e) => setEditProj({ ...editProj, claudeDocsModel: e.target.value })}
+                  >
+                    {modelOptions.claude.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
                 </div>
                 <div className="field">
                   <label>Codex Model</label>
@@ -1388,6 +1437,7 @@ export function App() {
                         name: editProj.name,
                         devBranch: editProj.devBranch,
                         claudeModel: safeClaude || null,
+                        claudeDocsModel: editProj.claudeDocsModel || 'sonnet',
                         codexModel: safeCodex || null,
                         maxConcurrentWorkers: editProj.maxConcurrentWorkers,
                         maxReviewAttempts: editProj.maxReviewAttempts,

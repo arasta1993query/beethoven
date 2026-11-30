@@ -190,6 +190,14 @@ export class GitService {
     });
   }
 
+  async deleteLocalBranch(repoPath: string, branchName: string): Promise<void> {
+    const safeRepo = assertAllowedRepoPath(repoPath);
+    await this.withRepoLock(safeRepo, async () => {
+      // Safe delete (-d): only removes branches already merged into HEAD/dev_branch
+      await this.git(safeRepo, ['branch', '-d', branchName]).catch(() => {});
+    });
+  }
+
   async listWorktrees(repoPath: string): Promise<Array<{ path: string; branch?: string; head?: string }>> {
     const safeRepo = assertAllowedRepoPath(repoPath);
     const { stdout } = await this.git(safeRepo, ['worktree', 'list', '--porcelain']);

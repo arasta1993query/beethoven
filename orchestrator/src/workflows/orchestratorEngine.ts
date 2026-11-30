@@ -23,6 +23,7 @@ import {
   RoadmapOutputSchema,
   type TaskDefinition,
 } from '../schemas/contracts.js';
+import { saveExecutionLogFile } from '../services/executionLogStore.js';
 import { eventBus, logger } from '../services/logger.js';
 import { processRegistry } from '../services/processRegistry.js';
 import {
@@ -41,6 +42,7 @@ import {
   validateAllowedFilesScope,
   validateVerificationCommand,
 } from '../services/security.js';
+import { extractCoveredTestScenarios } from '../services/testCoverageExtractor.js';
 import { runVerificationCommands } from '../services/verifier.js';
 import { detectDependencyCycle, fileScopesOverlap, selectEligibleTasks } from './scheduler.js';
 
@@ -56,6 +58,7 @@ export interface ProjectRow {
   status: string;
   current_milestone: string;
   claude_model: string | null;
+  claude_docs_model: string | null;
   codex_model: string | null;
   max_concurrent_workers: number;
   max_review_attempts: number;
@@ -1741,12 +1744,13 @@ export class OrchestratorEngine {
       if (!integratedCommitHash) return;
       const commitHash = integratedCommitHash;
 
-      // Cleanup worktree after successful integration
+      // Cleanup worktree and safely delete merged local task branch
       await gitService.removeTaskWorktree(project.repo_path, worktreePath).catch(() => {});
+      await gitService.deleteLocalBranch(project.repo_path, branchName).catch(() => {});
 
-      // 7. COMPLETED
+      // 7. COMPLETED (always clear lease_owner & lease_expires_at unconditionally)
       await query(
-        `UPDATE tasks SET completed_at = NOW(), worktree_path = NULL WHERE id = $1`,
+        `UPDATE tasks SET completed_at = NOW(), worktree_path = NULL, lease_owner = NULL, lease_expires_at = NULL WHERE id = $1`,
         [taskId],
       );
       await this.transitionTask(
@@ -1777,6 +1781,10 @@ export class OrchestratorEngine {
       ]);
       const current = await this.getTask(taskId);
       if (current && !['COMPLETED', 'CANCELLED', 'SKIPPED', 'AWAITING_HUMAN'].includes(current.status)) {
+        await query(
+          `UPDATE tasks SET lease_owner = NULL, lease_expires_at = NULL WHERE id = $1`,
+          [taskId],
+        );
         await this.transitionTask(projectId, taskId, current.status, 'FAILED', msg);
         await notificationService.notify({
           projectId,
@@ -1829,6 +1837,11 @@ export class OrchestratorEngine {
       ]);
     }
 
+    const coveredTestScenarios = await extractCoveredTestScenarios(
+      params.worktreePath,
+      params.diffSnap.changedFiles,
+    );
+
     const basePrompt = buildClaudeReviewPrompt({
       taskKey: task.task_key,
       title: task.title,
@@ -1841,6 +1854,7 @@ export class OrchestratorEngine {
       verification: params.verification,
       previousReviews: params.previousReviews,
       scopeViolations: params.scopeViolations,
+      coveredTestScenarios,
     });
 
     // Retry once on malformed structured output
@@ -1974,7 +1988,7 @@ export class OrchestratorEngine {
       phase: 'documentation',
       workingDir: params.worktreePath,
       prompt,
-      model: params.project.claude_model,
+      model: params.project.claude_docs_model || 'sonnet',
       systemPrompt: CLAUDE_ARCHITECT_SYSTEM_PROMPT,
       externalSessionId: docSessionExtId,
       jsonSchema: DOCS_UPDATE_JSON_SCHEMA,
@@ -2254,19 +2268,44 @@ export class OrchestratorEngine {
 
     processRegistry.unregister(executionId);
 
+    // Save full prompt, stdout, stderr, and parsed output to an external JSON file
+    // so SQLite stays compact and fast, keeping only log_file_path + compact prompt preview in DB.
+    let logFilePath: string | null = null;
+    try {
+      logFilePath = await saveExecutionLogFile({
+        id: executionId,
+        projectId: params.projectId,
+        taskId: params.taskId,
+        sessionId: params.sessionId,
+        agentType: params.agentType,
+        phase: params.phase,
+        status: result.status,
+        exitCode: result.exitCode,
+        durationMs: result.durationMs,
+        prompt: params.prompt,
+        parsedOutput: result.structuredOutput,
+        rawStdout: result.rawStdout,
+        rawStderr: result.rawStderr,
+        errorMessage: result.errorMessage ?? null,
+        savedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      logger.warn({ err, executionId }, 'Failed to write external execution log JSON');
+    }
+
     await query(
       `UPDATE agent_executions
-       SET status = $1, exit_code = $2, raw_stdout = $3, raw_stderr = $4,
-           parsed_output = $5::jsonb, duration_ms = $6, error_message = $7, finished_at = NOW()
+       SET status = $1, exit_code = $2, prompt = $3, raw_stdout = '', raw_stderr = '',
+           parsed_output = $4::jsonb, duration_ms = $5, error_message = $6, log_file_path = $7, finished_at = NOW()
        WHERE id = $8`,
       [
         result.status,
         result.exitCode,
-        result.rawStdout,
-        result.rawStderr,
+        params.prompt.slice(0, 2000),
         result.structuredOutput !== undefined ? JSON.stringify(result.structuredOutput) : null,
         result.durationMs,
         result.errorMessage ?? null,
+        logFilePath,
         executionId,
       ],
     );

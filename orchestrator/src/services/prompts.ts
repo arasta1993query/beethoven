@@ -1,3 +1,4 @@
+import type { CoveredTestsSummary } from './testCoverageExtractor.js';
 import type { VerificationSummary } from './verifier.js';
 
 export const CLAUDE_ARCHITECT_SYSTEM_PROMPT = `You are the Architect and Technical Lead in the Beethoven autonomous software development orchestrator.
@@ -187,6 +188,7 @@ export function buildClaudeReviewPrompt(params: {
   verification: VerificationSummary;
   previousReviews: Array<{ attemptNumber: number; decision: string; summary: string }>;
   scopeViolations: string[];
+  coveredTestScenarios?: CoveredTestsSummary[];
   postMergeRereview?: boolean;
 }): string {
   const verificationText = params.verification.results
@@ -214,13 +216,21 @@ export function buildClaudeReviewPrompt(params: {
   // the actual files directly in the worktree using Read, Glob, and Grep (saves tokens and avoids truncation).
   const includeInlineDiff = params.gitDiff.length > 0 && params.gitDiff.length <= 6_000;
 
+  const coveredTestsText =
+    params.coveredTestScenarios && params.coveredTestScenarios.length > 0
+      ? params.coveredTestScenarios
+          .map((g) => `- ${g.file}:\n  ${g.tests.join(', ')}`)
+          .join('\n')
+      : '';
+
   return [
     `Perform an independent code review for task ${params.taskKey}: ${params.title} (Review Attempt #${params.attemptNumber}).`,
     params.postMergeRereview
       ? 'NOTE: This is a post-merge re-review because the development branch advanced while this task was being implemented.'
       : '',
     'You are running directly inside the task Git worktree with Read, Glob, and Grep tools.',
-    'Inspect the actual changed files directly as needed to verify every acceptance criterion, architecture alignment, security, and edge cases. Do NOT trust any agent self-report.',
+    'The final build and tests were ALREADY executed by the orchestrator (see Verification Results below) — do NOT ask to re-run passing tests.',
+    'Instead, compare the covered test scenarios and actual changed code against every acceptance criterion, and focus on missing edge cases, uncovered scenarios, bugs, regressions, and security issues.',
     '',
     `Task Description:\n${params.description}`,
     '',
@@ -230,11 +240,15 @@ export function buildClaudeReviewPrompt(params: {
     `Changed Files (${params.changedFiles.length}):`,
     params.changedFiles.join('\n') || '(none)',
     '',
+    coveredTestsText
+      ? `Test Scenarios Already Covered by Codex (verified passing above):\n${coveredTestsText}\n(If an important scenario or edge case is missing from this list, reject and ask Codex to add a test covering it.)`
+      : '',
+    '',
     params.scopeViolations.length > 0
       ? `NOTE — Files modified outside allowedFiles scope (${params.scopeViolations.length}): ${params.scopeViolations.slice(0, 20).join(', ')}`
       : '',
     '',
-    `Verification Results (allPassed=${params.verification.allPassed}):`,
+    `Final Verification Results (allPassed=${params.verification.allPassed}):`,
     verificationText || '(no verification commands configured)',
     '',
     'Previous Review History:',
@@ -245,7 +259,7 @@ export function buildClaudeReviewPrompt(params: {
       : 'Use Read, Glob, and Grep in this worktree to inspect the changed files directly (skip generated migration designer/snapshot boilerplate unless needed).',
     '',
     'Decide status: "approved" | "rejected" | "blocked" | "human_review_required".',
-    'If verification failed or any acceptance criterion is unmet, you MUST reject and provide a concrete fixPrompt for Codex.',
+    'If verification failed or any acceptance criterion or critical edge case is unmet, reject and provide a concrete fixPrompt for Codex.',
     'Return strictly valid JSON matching the required schema.',
   ]
     .filter(Boolean)
