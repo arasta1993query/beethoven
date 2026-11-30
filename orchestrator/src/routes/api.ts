@@ -121,6 +121,76 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
     res.json(result);
   });
 
+  // Discover existing local Git repositories under authorized directories (read-only)
+  router.get('/system/discover-repos', async (_req, res) => {
+    const existingRes = await query<{ repo_path: string }>(`SELECT repo_path FROM projects`);
+    const registeredPaths = new Set(existingRes.rows.map((r) => path.resolve(r.repo_path)));
+
+    const scanRoots = new Set<string>();
+    for (const root of config.allowedRepoRoots) {
+      // Avoid scanning entire /home/<user> directly; scan common project subfolders if root is $HOME
+      if (root === process.env.HOME) {
+        for (const sub of ['MyProject', 'Projects', 'projects', 'workspace', 'code', 'dev']) {
+          const candidate = path.join(root, sub);
+          try {
+            const st = await fs.stat(candidate);
+            if (st.isDirectory()) scanRoots.add(candidate);
+          } catch {
+            // ignore missing folder
+          }
+        }
+      } else if (!root.startsWith('/tmp')) {
+        scanRoots.add(root);
+      }
+    }
+
+    const discovered: Array<{
+      name: string;
+      repoPath: string;
+      currentBranch: string;
+      hasClaudeMd: boolean;
+      hasAgentsMd: boolean;
+      hasDocsDir: boolean;
+      alreadyRegistered: boolean;
+    }> = [];
+
+    for (const scanRoot of scanRoots) {
+      let entries;
+      try {
+        entries = await fs.readdir(scanRoot, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+        const fullPath = path.resolve(scanRoot, entry.name);
+        // Skip Beethoven itself
+        if (entry.name === 'Beethoven') continue;
+        if (!(await gitService.isGitRepo(fullPath))) continue;
+
+        const [currentBranch, hasClaudeMd, hasAgentsMd, hasDocsDir] = await Promise.all([
+          gitService.getCurrentBranch(fullPath).catch(() => 'main'),
+          fs.access(path.join(fullPath, 'CLAUDE.md')).then(() => true).catch(() => false),
+          fs.access(path.join(fullPath, 'AGENTS.md')).then(() => true).catch(() => false),
+          fs.access(path.join(fullPath, 'docs')).then(() => true).catch(() => false),
+        ]);
+
+        discovered.push({
+          name: entry.name,
+          repoPath: fullPath,
+          currentBranch,
+          hasClaudeMd,
+          hasAgentsMd,
+          hasDocsDir,
+          alreadyRegistered: registeredPaths.has(fullPath),
+        });
+      }
+    }
+
+    discovered.sort((a, b) => a.name.localeCompare(b.name));
+    res.json({ repos: discovered });
+  });
+
   // --- Projects ---
   router.get('/projects', async (_req, res) => {
     const result = await query(

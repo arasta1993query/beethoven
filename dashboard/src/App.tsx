@@ -20,6 +20,7 @@ export function App() {
   const [loginError, setLoginError] = useState('');
 
   const [agentsHealth, setAgentsHealth] = useState<any>(null);
+  const [discoveredRepos, setDiscoveredRepos] = useState<any[]>([]);
   const [projects, setProjects] = useState<any[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [projectDetail, setProjectDetail] = useState<any>(null);
@@ -53,16 +54,18 @@ export function App() {
 
   async function refreshAll() {
     try {
-      const [h, p, a, n] = await Promise.all([
+      const [h, p, a, n, d] = await Promise.all([
         apiFetch<any>('/system/agents'),
         apiFetch<{ projects: any[] }>('/projects'),
         apiFetch<{ approvals: any[] }>('/approvals'),
         apiFetch<{ notifications: any[] }>('/notifications'),
+        apiFetch<{ repos: any[] }>('/system/discover-repos').catch(() => ({ repos: [] })),
       ]);
       setAgentsHealth(h);
       setProjects(p.projects);
       setApprovals(a.approvals);
       setNotifications(n.notifications);
+      setDiscoveredRepos(d.repos || []);
       if (!selectedProjectId && p.projects.length > 0) {
         setSelectedProjectId(p.projects[0].id);
       }
@@ -267,8 +270,54 @@ export function App() {
           </div>
 
           {tab === 'new' && (
-            <div className="card" style={{ maxWidth: 680 }}>
-              <h3>Create or Register Project</h3>
+            <div className="card" style={{ maxWidth: 760 }}>
+              <h3>Create or Register Local Project</h3>
+              {discoveredRepos.length > 0 && (
+                <div className="card" style={{ background: '#0d1117', marginBottom: 14 }}>
+                  <h4 style={{ marginTop: 0 }}>Discovered Local Git Repositories ({discoveredRepos.length})</h4>
+                  <p className="muted" style={{ marginTop: -6 }}>
+                    Click any existing repository to auto-fill its path and settings (read-only scan; nothing is modified until you register and approve a plan).
+                  </p>
+                  <div style={{ maxHeight: 220, overflowY: 'auto', display: 'grid', gap: 6 }}>
+                    {discoveredRepos.map((repo) => (
+                      <div
+                        key={repo.repoPath}
+                        className="row"
+                        style={{
+                          justifyContent: 'space-between',
+                          padding: '6px 10px',
+                          border: '1px solid #30363d',
+                          borderRadius: 6,
+                        }}
+                      >
+                        <div>
+                          <strong>{repo.name}</strong>{' '}
+                          <span className="muted">({repo.currentBranch})</span>
+                          {repo.hasClaudeMd && <span className="badge info" style={{ marginLeft: 6 }}>CLAUDE.md</span>}
+                          {repo.hasAgentsMd && <span className="badge purple" style={{ marginLeft: 4 }}>AGENTS.md</span>}
+                          {repo.hasDocsDir && <span className="badge ok" style={{ marginLeft: 4 }}>docs/</span>}
+                          <div className="muted" style={{ fontSize: 11 }}>{repo.repoPath}</div>
+                        </div>
+                        <button
+                          disabled={repo.alreadyRegistered}
+                          onClick={() =>
+                            setNewProj((prev) => ({
+                              ...prev,
+                              name: repo.name,
+                              repoPath: repo.repoPath,
+                              devBranch: repo.currentBranch === 'main' || repo.currentBranch === 'master'
+                                ? 'develop'
+                                : repo.currentBranch,
+                            }))
+                          }
+                        >
+                          {repo.alreadyRegistered ? 'Registered' : 'Use This Repo'}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
               <div className="grid-2">
                 <div className="field">
                   <label>Project Name</label>
