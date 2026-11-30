@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 export const TaskDefinitionSchema = z.object({
   taskId: z.string().min(1).max(64).regex(/^[A-Za-z0-9_-]+$/),
+  milestoneKey: z.string().min(1).max(64).optional(),
   title: z.string().min(1).max(200),
   description: z.string().min(1),
   implementationPrompt: z.string().min(1),
@@ -16,6 +17,63 @@ export const TaskDefinitionSchema = z.object({
 });
 
 export type TaskDefinition = z.infer<typeof TaskDefinitionSchema>;
+
+export const MilestoneItemSchema = z.object({
+  milestoneKey: z.string().min(1).max(64).regex(/^[A-Za-z0-9._-]+$/),
+  title: z.string().min(1).max(200),
+  description: z.string().default(''),
+  status: z.enum(['completed', 'in_progress', 'pending']).default('pending'),
+  dependencies: z.array(z.string().min(1)).default([]),
+  parallelizable: z.boolean().default(true),
+  estimatedScope: z.array(z.string().min(1)).default([]),
+  sourceDoc: z.string().default(''),
+});
+
+export type MilestoneItem = z.infer<typeof MilestoneItemSchema>;
+
+export const RoadmapOutputSchema = z.object({
+  summary: z.string().min(1),
+  detectedFiles: z.array(z.string()).default([]),
+  milestones: z.array(MilestoneItemSchema).min(1),
+});
+
+export type RoadmapOutput = z.infer<typeof RoadmapOutputSchema>;
+
+export const ROADMAP_JSON_SCHEMA = {
+  type: 'object',
+  required: ['summary', 'detectedFiles', 'milestones'],
+  properties: {
+    summary: { type: 'string' },
+    detectedFiles: { type: 'array', items: { type: 'string' } },
+    milestones: {
+      type: 'array',
+      minItems: 1,
+      items: {
+        type: 'object',
+        required: [
+          'milestoneKey',
+          'title',
+          'description',
+          'status',
+          'dependencies',
+          'parallelizable',
+          'estimatedScope',
+          'sourceDoc',
+        ],
+        properties: {
+          milestoneKey: { type: 'string' },
+          title: { type: 'string' },
+          description: { type: 'string' },
+          status: { type: 'string', enum: ['completed', 'in_progress', 'pending'] },
+          dependencies: { type: 'array', items: { type: 'string' } },
+          parallelizable: { type: 'boolean' },
+          estimatedScope: { type: 'array', items: { type: 'string' } },
+          sourceDoc: { type: 'string' },
+        },
+      },
+    },
+  },
+};
 
 export const PlanOutputSchema = z.object({
   milestone: z.string().min(1).max(200),
@@ -78,6 +136,7 @@ export const PLAN_JSON_SCHEMA = {
         ],
         properties: {
           taskId: { type: 'string' },
+          milestoneKey: { type: 'string' },
           title: { type: 'string' },
           description: { type: 'string' },
           implementationPrompt: { type: 'string' },

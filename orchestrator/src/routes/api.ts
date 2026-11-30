@@ -316,7 +316,7 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
       res.status(404).json({ error: 'Project not found' });
       return;
     }
-    const [tasks, sessions, approvals, refinementMessages, worktrees] = await Promise.all([
+    const [tasks, sessions, approvals, refinementMessages, milestones, worktrees] = await Promise.all([
       query(`SELECT * FROM tasks WHERE project_id = $1 ORDER BY priority ASC, created_at ASC`, [
         project.id,
       ]),
@@ -329,6 +329,9 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
       query(`SELECT * FROM refinement_messages WHERE project_id = $1 ORDER BY created_at ASC`, [
         project.id,
       ]),
+      query(`SELECT * FROM milestones WHERE project_id = $1 ORDER BY sort_order ASC`, [
+        project.id,
+      ]),
       gitService.listWorktrees(project.repo_path).catch(() => []),
     ]);
 
@@ -338,6 +341,7 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
       sessions: sessions.rows,
       approvals: approvals.rows,
       refinementMessages: refinementMessages.rows,
+      milestones: milestones.rows,
       worktrees,
     });
   });
@@ -424,6 +428,27 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
     const startImmediately = req.body?.startImmediately !== false;
     await engine.approvePlanAndStart(req.params.id, startImmediately);
     res.json({ status: startImmediately ? 'ACTIVE' : 'PAUSED' });
+  });
+
+  // --- Roadmap & Autonomous Multi-Milestone Execution ---
+  router.post('/projects/:id/roadmap/discover', async (req, res) => {
+    const out = await engine.discoverRoadmap(req.params.id);
+    res.json(out);
+  });
+
+  router.post('/projects/:id/milestones/:milestoneKey/run', async (req, res) => {
+    const out = await engine.runSingleMilestone(req.params.id, req.params.milestoneKey);
+    res.json(out);
+  });
+
+  router.post('/projects/:id/roadmap/do-it-all', async (req, res) => {
+    const out = await engine.startDoItAll(req.params.id);
+    res.json(out);
+  });
+
+  router.post('/projects/:id/roadmap/stop-auto', async (req, res) => {
+    await engine.stopAutoContinue(req.params.id);
+    res.json({ autoContinueMilestones: false });
   });
 
   // --- Project Execution Controls ---

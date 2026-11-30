@@ -18,12 +18,14 @@ const JSON_COLUMNS = new Set([
   'changed_files',
   'verification_results',
   'payload',
+  'estimated_scope',
 ]);
 
 const BOOLEAN_COLUMNS = new Set([
   'parallelizable',
   'requires_human_approval',
   'requires_human_intervention',
+  'auto_continue_milestones',
 ]);
 
 export interface QueryResult<T = Record<string, unknown>> {

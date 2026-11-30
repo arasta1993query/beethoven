@@ -21,6 +21,68 @@ export function buildRefinementPrompt(params: {
   ].join('\n');
 }
 
+export function buildRoadmapDiscoveryPrompt(params: {
+  projectName: string;
+  docsPaths: string[];
+}): string {
+  return [
+    `Inspect the repository for project "${params.projectName}" and detect its roadmap, milestones, or task list.`,
+    `Search documentation paths (${params.docsPaths.join(', ')}), any roadmap/milestone/plan/progress/TODO markdown files, and the actual codebase.`,
+    '',
+    'For EACH milestone you find (in logical execution order):',
+    '- Give it a short stable milestoneKey (e.g., M0, M1, M2, M3 or PHASE-1, PHASE-2).',
+    '- Set status accurately by checking the ACTUAL codebase and progress docs:',
+    '  - "completed": already implemented in the repository.',
+    '  - "in_progress": partially implemented.',
+    '  - "pending": not yet implemented.',
+    '- Specify dependencies (array of milestoneKey values that must be completed first).',
+    '- Set parallelizable: true if this milestone can safely execute in parallel with other independent milestones (non-overlapping code modules/directories).',
+    '- Specify estimatedScope (top-level directories or module paths this milestone will touch, e.g., ["backend/auth/", "frontend/web/"]).',
+    '- Specify sourceDoc (the file path where this milestone is defined).',
+    '',
+    'Return strictly valid JSON matching the required schema.',
+  ].join('\n');
+}
+
+export function buildMultiMilestonePlanningPrompt(params: {
+  projectName: string;
+  targetMilestones: Array<{
+    milestoneKey: string;
+    title: string;
+    description: string;
+    estimatedScope: string[];
+  }>;
+  docsPaths: string[];
+  existingTaskKeys: string[];
+  maxConcurrentWorkers: number;
+}): string {
+  const milestoneBlock = params.targetMilestones
+    .map(
+      (m) =>
+        `- ${m.milestoneKey}: ${m.title}\n  Description: ${m.description}\n  Estimated scope: ${m.estimatedScope.join(', ') || 'infer from docs'}`,
+    )
+    .join('\n');
+
+  return [
+    `Generate actionable Codex implementation tasks for project "${params.projectName}" covering the following target milestone(s):`,
+    milestoneBlock,
+    '',
+    `Inspect the repository documentation (${params.docsPaths.join(', ')}) and current codebase.`,
+    params.existingTaskKeys.length > 0
+      ? `Already existing task IDs (DO NOT reuse): ${params.existingTaskKeys.join(', ')}`
+      : '',
+    '',
+    'CRITICAL INSTRUCTIONS FOR PARALLEL EXECUTION:',
+    `- Up to ${params.maxConcurrentWorkers} Codex workers can run concurrently in isolated Git worktrees.`,
+    '- If 2 target milestones (or independent tasks within them) touch NON-OVERLAPPING files/modules, give them distinct non-overlapping allowedFiles and set parallelizable: true with dependencies: [] so Beethoven runs 2 Codex workers in parallel!',
+    '- Set each task\'s "milestoneKey" field to the exact milestoneKey it belongs to (e.g., "M2" or "M3").',
+    '- Provide thorough, self-contained implementationPrompt instructions, concrete acceptanceCriteria, and valid verificationCommands for each task.',
+    '- Return strictly valid JSON matching the required schema.',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
 export function buildPlanningPrompt(params: {
   projectName: string;
   milestone: string;

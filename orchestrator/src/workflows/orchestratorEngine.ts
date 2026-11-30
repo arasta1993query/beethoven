@@ -19,6 +19,8 @@ import {
   PlanOutputSchema,
   REVIEW_JSON_SCHEMA,
   ReviewOutputSchema,
+  ROADMAP_JSON_SCHEMA,
+  RoadmapOutputSchema,
   type TaskDefinition,
 } from '../schemas/contracts.js';
 import { eventBus, logger } from '../services/logger.js';
@@ -29,8 +31,10 @@ import {
   buildClaudeReviewPrompt,
   buildCodexFixPrompt,
   buildCodexImplementationPrompt,
+  buildMultiMilestonePlanningPrompt,
   buildPlanningPrompt,
   buildRefinementPrompt,
+  buildRoadmapDiscoveryPrompt,
 } from '../services/prompts.js';
 import {
   detectSensitiveChanges,
@@ -38,7 +42,7 @@ import {
   validateVerificationCommand,
 } from '../services/security.js';
 import { runVerificationCommands } from '../services/verifier.js';
-import { detectDependencyCycle, selectEligibleTasks } from './scheduler.js';
+import { detectDependencyCycle, fileScopesOverlap, selectEligibleTasks } from './scheduler.js';
 
 export interface ProjectRow {
   id: string;
@@ -59,6 +63,23 @@ export interface ProjectRow {
   allowed_command_prefixes: string[];
   git_policy: GitPolicy;
   docs_paths: string[];
+  auto_continue_milestones: boolean;
+}
+
+export interface MilestoneRow {
+  id: string;
+  project_id: string;
+  milestone_key: string;
+  title: string;
+  description: string;
+  status: 'pending' | 'in_progress' | 'completed' | 'skipped' | 'failed';
+  dependencies: string[];
+  parallelizable: boolean;
+  estimated_scope: string[];
+  source_doc: string;
+  sort_order: number;
+  started_at: string | null;
+  completed_at: string | null;
 }
 
 export interface TaskRow {
@@ -120,6 +141,7 @@ export class OrchestratorEngine {
   private pollTimer: NodeJS.Timeout | null = null;
   private ticking = false;
   private readonly runningTasks = new Set<string>();
+  private readonly planningProjects = new Set<string>();
 
   constructor(deps?: { claude?: IClaudeAdapter; codex?: ICodexAdapter }) {
     this.claude = deps?.claude ?? new ClaudeCliAdapter();
@@ -530,20 +552,22 @@ export class OrchestratorEngine {
     projectId: string,
     milestone: string,
     tasks: TaskDefinition[],
+    initialStatus: 'PLANNING' | 'TASK_READY' = 'PLANNING',
   ): Promise<TaskRow[]> {
     const inserted: TaskRow[] = [];
     for (const t of tasks) {
+      const taskMilestone = t.milestoneKey || milestone;
       const res = await query<TaskRow>(
         `INSERT INTO tasks (
           project_id, task_key, milestone, title, description, implementation_prompt,
           dependencies, parallelizable, priority, estimated_complexity,
           allowed_files, acceptance_criteria, verification_commands, requires_human_approval, status
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11::jsonb,$12::jsonb,$13::jsonb,$14,'PLANNING')
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11::jsonb,$12::jsonb,$13::jsonb,$14,$15)
         RETURNING *`,
         [
           projectId,
           t.taskId,
-          milestone,
+          taskMilestone,
           t.title,
           t.description,
           t.implementationPrompt,
@@ -555,11 +579,361 @@ export class OrchestratorEngine {
           JSON.stringify(t.acceptanceCriteria),
           JSON.stringify(t.verificationCommands),
           t.requiresHumanApproval,
+          initialStatus,
         ],
       );
       inserted.push(res.rows[0]);
     }
     return inserted;
+  }
+
+  // -------------------------------------------------------------------------
+  // Roadmap Discovery, Single-Milestone Run & Autonomous "Do It All"
+  // -------------------------------------------------------------------------
+
+  async discoverRoadmap(projectId: string) {
+    const project = await this.getProject(projectId);
+    if (!project) throw new Error('Project not found');
+
+    const sessionExtId = crypto.randomUUID();
+    const sessIns = await query<{ id: string }>(
+      `INSERT INTO agent_sessions (project_id, agent_type, role, external_session_id, working_dir, status)
+       VALUES ($1, 'claude', 'planning', $2, $3, 'active') RETURNING id`,
+      [projectId, sessionExtId, project.repo_path],
+    );
+    const dbSessionId = sessIns.rows[0].id;
+
+    const prompt = buildRoadmapDiscoveryPrompt({
+      projectName: project.name,
+      docsPaths: project.docs_paths,
+    });
+
+    const result = await this.runTrackedAgent({
+      projectId,
+      taskId: null,
+      sessionId: dbSessionId,
+      agentType: 'claude',
+      phase: 'planning',
+      workingDir: project.repo_path,
+      prompt,
+      model: project.claude_model,
+      systemPrompt: CLAUDE_ARCHITECT_SYSTEM_PROMPT,
+      externalSessionId: sessionExtId,
+      jsonSchema: ROADMAP_JSON_SCHEMA,
+      readOnly: true,
+    });
+
+    await query(`UPDATE agent_sessions SET status = 'completed', updated_at = NOW() WHERE id = $1`, [
+      dbSessionId,
+    ]);
+
+    if (result.status !== 'succeeded') {
+      await this.handleAgentInfrastructureFailure(projectId, null, 'claude', result);
+      throw new Error(result.errorMessage || `Roadmap discovery failed (${result.status})`);
+    }
+
+    const parsed = RoadmapOutputSchema.safeParse(result.structuredOutput);
+    if (!parsed.success) {
+      throw new Error(`Invalid roadmap output from Claude: ${parsed.error.message}`);
+    }
+
+    const roadmap = parsed.data;
+    const saved: MilestoneRow[] = [];
+
+    for (let idx = 0; idx < roadmap.milestones.length; idx++) {
+      const m = roadmap.milestones[idx];
+      const existing = await query<MilestoneRow>(
+        `SELECT * FROM milestones WHERE project_id = $1 AND milestone_key = $2`,
+        [projectId, m.milestoneKey],
+      );
+      if (existing.rows[0]) {
+        const preservedStatus =
+          existing.rows[0].status === 'completed' ? 'completed' : m.status;
+        const upd = await query<MilestoneRow>(
+          `UPDATE milestones
+           SET title = $1, description = $2, status = $3, dependencies = $4,
+               parallelizable = $5, estimated_scope = $6, source_doc = $7,
+               sort_order = $8, updated_at = NOW()
+           WHERE id = $9 RETURNING *`,
+          [
+            m.title,
+            m.description,
+            preservedStatus,
+            JSON.stringify(m.dependencies),
+            m.parallelizable,
+            JSON.stringify(m.estimatedScope),
+            m.sourceDoc,
+            idx + 1,
+            existing.rows[0].id,
+          ],
+        );
+        saved.push(upd.rows[0]);
+      } else {
+        const ins = await query<MilestoneRow>(
+          `INSERT INTO milestones (
+            project_id, milestone_key, title, description, status,
+            dependencies, parallelizable, estimated_scope, source_doc, sort_order
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
+          [
+            projectId,
+            m.milestoneKey,
+            m.title,
+            m.description,
+            m.status,
+            JSON.stringify(m.dependencies),
+            m.parallelizable,
+            JSON.stringify(m.estimatedScope),
+            m.sourceDoc,
+            idx + 1,
+          ],
+        );
+        saved.push(ins.rows[0]);
+      }
+    }
+
+    eventBus.emitEvent({
+      type: 'project.updated',
+      projectId,
+      payload: { roadmapSummary: roadmap.summary, milestoneCount: saved.length },
+    });
+
+    return {
+      summary: roadmap.summary,
+      detectedFiles: roadmap.detectedFiles,
+      milestones: saved,
+    };
+  }
+
+  private selectNextEligibleMilestones(
+    allMilestones: MilestoneRow[],
+    maxConcurrent: number,
+  ): MilestoneRow[] {
+    const byKey = new Map(allMilestones.map((m) => [m.milestone_key, m]));
+    const active = allMilestones.filter((m) => m.status === 'in_progress');
+    const slots = Math.max(0, maxConcurrent - active.length);
+    if (slots === 0) return [];
+    if (active.some((m) => !m.parallelizable)) return [];
+
+    const eligible = allMilestones
+      .filter((m) => m.status === 'pending')
+      .filter((m) =>
+        (m.dependencies || []).every((depKey) => {
+          const dep = byKey.get(depKey);
+          return !dep || dep.status === 'completed' || dep.status === 'skipped';
+        }),
+      )
+      .sort((a, b) => a.sort_order - b.sort_order);
+
+    const chosen: MilestoneRow[] = [];
+    const running = [...active];
+
+    for (const cand of eligible) {
+      if (chosen.length >= slots) break;
+      if (!cand.parallelizable && running.length > 0) continue;
+      const overlaps = running.some((other) =>
+        fileScopesOverlap(cand.estimated_scope || [], other.estimated_scope || []),
+      );
+      if (overlaps) continue;
+      chosen.push(cand);
+      running.push(cand);
+      if (!cand.parallelizable) break;
+    }
+
+    return chosen;
+  }
+
+  async runMilestonesNow(projectId: string, targets: MilestoneRow[]) {
+    if (targets.length === 0) return { tasks: [], milestones: [] };
+    if (this.planningProjects.has(projectId)) {
+      throw new Error('Planning is already in progress for this project');
+    }
+
+    const project = await this.getProject(projectId);
+    if (!project) throw new Error('Project not found');
+
+    this.planningProjects.add(projectId);
+    try {
+      await gitService.ensureDevBranch(project.repo_path, project.dev_branch);
+
+      const existingTasksRes = await query<{ task_key: string }>(
+        `SELECT task_key FROM tasks WHERE project_id = $1`,
+        [projectId],
+      );
+
+      const label = targets.map((t) => t.milestone_key).join(' + ');
+      await query(
+        `UPDATE projects SET status = 'PLANNING', current_milestone = $1, updated_at = NOW() WHERE id = $2`,
+        [label, projectId],
+      );
+
+      const planningSessionId = crypto.randomUUID();
+      const sessIns = await query<{ id: string }>(
+        `INSERT INTO agent_sessions (project_id, agent_type, role, external_session_id, working_dir, status)
+         VALUES ($1, 'claude', 'planning', $2, $3, 'active') RETURNING id`,
+        [projectId, planningSessionId, project.repo_path],
+      );
+      const dbSessionId = sessIns.rows[0].id;
+
+      const prompt = buildMultiMilestonePlanningPrompt({
+        projectName: project.name,
+        targetMilestones: targets.map((m) => ({
+          milestoneKey: m.milestone_key,
+          title: m.title,
+          description: m.description,
+          estimatedScope: m.estimated_scope || [],
+        })),
+        docsPaths: project.docs_paths,
+        existingTaskKeys: existingTasksRes.rows.map((r) => r.task_key),
+        maxConcurrentWorkers: project.max_concurrent_workers,
+      });
+
+      const result = await this.runTrackedAgent({
+        projectId,
+        taskId: null,
+        sessionId: dbSessionId,
+        agentType: 'claude',
+        phase: 'planning',
+        workingDir: project.repo_path,
+        prompt,
+        model: project.claude_model,
+        systemPrompt: CLAUDE_ARCHITECT_SYSTEM_PROMPT,
+        externalSessionId: planningSessionId,
+        jsonSchema: PLAN_JSON_SCHEMA,
+        readOnly: true,
+      });
+
+      await query(`UPDATE agent_sessions SET status = 'completed', updated_at = NOW() WHERE id = $1`, [
+        dbSessionId,
+      ]);
+
+      if (result.status !== 'succeeded') {
+        await query(`UPDATE projects SET status = 'PAUSED', updated_at = NOW() WHERE id = $1`, [
+          projectId,
+        ]);
+        await this.handleAgentInfrastructureFailure(projectId, null, 'claude', result);
+        throw new Error(result.errorMessage || `Milestone planning failed (${result.status})`);
+      }
+
+      const parsed = PlanOutputSchema.safeParse(result.structuredOutput);
+      if (!parsed.success) {
+        await query(`UPDATE projects SET status = 'PAUSED', updated_at = NOW() WHERE id = $1`, [
+          projectId,
+        ]);
+        throw new Error(`Invalid plan output from Claude: ${parsed.error.message}`);
+      }
+
+      const plan = parsed.data;
+      const cycle = detectDependencyCycle(plan.tasks);
+      if (cycle) {
+        await query(`UPDATE projects SET status = 'PAUSED', updated_at = NOW() WHERE id = $1`, [
+          projectId,
+        ]);
+        throw new Error(`Circular dependency detected: ${cycle.join(' -> ')}`);
+      }
+
+      for (const task of plan.tasks) {
+        for (const cmd of task.verificationCommands) {
+          const check = validateVerificationCommand(cmd, project.allowed_command_prefixes);
+          if (!check.valid) {
+            throw new Error(`Task ${task.taskId} has disallowed verification command: ${check.reason}`);
+          }
+        }
+      }
+
+      const insertedTasks = await this.insertPlannedTasks(
+        projectId,
+        targets[0].milestone_key,
+        plan.tasks,
+        'TASK_READY',
+      );
+
+      for (const m of targets) {
+        await query(
+          `UPDATE milestones SET status = 'in_progress', started_at = COALESCE(started_at, NOW()), updated_at = NOW() WHERE id = $1`,
+          [m.id],
+        );
+      }
+
+      await query(
+        `UPDATE projects SET status = 'ACTIVE', plan_approved_at = COALESCE(plan_approved_at, NOW()), updated_at = NOW() WHERE id = $1`,
+        [projectId],
+      );
+
+      await notificationService.notify({
+        projectId,
+        eventType: 'milestone_started',
+        severity: 'info',
+        title: `Started milestone(s): ${label}`,
+        message: `${insertedTasks.length} tasks queued for autonomous Codex execution and Claude review.`,
+      });
+
+      this.tick().catch((err) => logger.error({ err }, 'Milestone start tick failed'));
+      return { tasks: insertedTasks, milestones: targets };
+    } finally {
+      this.planningProjects.delete(projectId);
+    }
+  }
+
+  async runSingleMilestone(projectId: string, milestoneKey: string) {
+    const res = await query<MilestoneRow>(
+      `SELECT * FROM milestones WHERE project_id = $1 AND milestone_key = $2`,
+      [projectId, milestoneKey],
+    );
+    const milestone = res.rows[0];
+    if (!milestone) throw new Error(`Milestone "${milestoneKey}" not found`);
+    if (milestone.status === 'completed') {
+      throw new Error(`Milestone "${milestoneKey}" is already completed`);
+    }
+    return this.runMilestonesNow(projectId, [milestone]);
+  }
+
+  async startDoItAll(projectId: string) {
+    const project = await this.getProject(projectId);
+    if (!project) throw new Error('Project not found');
+
+    await query(
+      `UPDATE projects SET auto_continue_milestones = 1, updated_at = NOW() WHERE id = $1`,
+      [projectId],
+    );
+
+    const msRes = await query<MilestoneRow>(
+      `SELECT * FROM milestones WHERE project_id = $1 ORDER BY sort_order ASC`,
+      [projectId],
+    );
+    if (msRes.rows.length === 0) {
+      await this.discoverRoadmap(projectId);
+    }
+
+    const updatedMs = (
+      await query<MilestoneRow>(
+        `SELECT * FROM milestones WHERE project_id = $1 ORDER BY sort_order ASC`,
+        [projectId],
+      )
+    ).rows;
+
+    const next = this.selectNextEligibleMilestones(updatedMs, project.max_concurrent_workers);
+    if (next.length > 0) {
+      return this.runMilestonesNow(projectId, next);
+    }
+
+    // If milestones are already in_progress, resume execution
+    await query(`UPDATE projects SET status = 'ACTIVE', updated_at = NOW() WHERE id = $1`, [
+      projectId,
+    ]);
+    this.tick().catch((err) => logger.error({ err }, 'Do-It-All resume tick failed'));
+    return { tasks: [], milestones: updatedMs.filter((m) => m.status === 'in_progress') };
+  }
+
+  async stopAutoContinue(projectId: string) {
+    await query(
+      `UPDATE projects SET auto_continue_milestones = 0, updated_at = NOW() WHERE id = $1`,
+      [projectId],
+    );
+    eventBus.emitEvent({
+      type: 'project.updated',
+      projectId,
+      payload: { autoContinueMilestones: false },
+    });
   }
 
   async approvePlanAndStart(projectId: string, startImmediately = true): Promise<void> {
@@ -635,13 +1009,57 @@ export class OrchestratorEngine {
     );
     const allTasks = tasksRes.rows;
 
-    // Check if all tasks are done
+    // Auto-complete any in_progress milestones whose tasks are all COMPLETED/SKIPPED
+    const msRes = await query<MilestoneRow>(
+      `SELECT * FROM milestones WHERE project_id = $1 ORDER BY sort_order ASC`,
+      [project.id],
+    );
+    const allMilestones = msRes.rows;
+    for (const m of allMilestones) {
+      if (m.status !== 'in_progress') continue;
+      const mTasks = allTasks.filter((t) => t.milestone === m.milestone_key);
+      if (
+        mTasks.length > 0 &&
+        mTasks.every((t) => ['COMPLETED', 'SKIPPED'].includes(t.status))
+      ) {
+        await query(
+          `UPDATE milestones SET status = 'completed', completed_at = NOW(), updated_at = NOW() WHERE id = $1`,
+          [m.id],
+        );
+        m.status = 'completed';
+        await notificationService.notify({
+          projectId: project.id,
+          eventType: 'milestone_completed',
+          severity: 'info',
+          title: `Milestone ${m.milestone_key} completed: ${m.title}`,
+          message: `All ${mTasks.length} tasks passed verification, Claude review, and Git integration.`,
+        });
+      }
+    }
+
+    // In Do-It-All mode, automatically advance to next eligible milestone(s) without waiting for approval
+    if (project.auto_continue_milestones && !this.planningProjects.has(project.id)) {
+      const nextMs = this.selectNextEligibleMilestones(allMilestones, project.max_concurrent_workers);
+      if (nextMs.length > 0) {
+        this.runMilestonesNow(project.id, nextMs).catch((err) => {
+          logger.error({ err, projectId: project.id }, 'Auto-continue next milestone failed');
+        });
+        return;
+      }
+    }
+
+    // Check if all tasks (and milestones when auto_continue_milestones is on) are done
+    const hasPendingMilestones =
+      project.auto_continue_milestones &&
+      allMilestones.some((m) => m.status === 'pending' || m.status === 'in_progress');
+
     if (
+      !hasPendingMilestones &&
       allTasks.length > 0 &&
       allTasks.every((t) => ['COMPLETED', 'SKIPPED', 'CANCELLED'].includes(t.status))
     ) {
       await query(
-        `UPDATE projects SET status = 'COMPLETED', updated_at = NOW() WHERE id = $1`,
+        `UPDATE projects SET status = 'COMPLETED', auto_continue_milestones = 0, updated_at = NOW() WHERE id = $1`,
         [project.id],
       );
       await notificationService.notify({

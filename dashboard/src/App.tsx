@@ -33,7 +33,7 @@ export function App() {
   const [projectDetail, setProjectDetail] = useState<any>(null);
   const [notifications, setNotifications] = useState<any[]>([]);
   const [approvals, setApprovals] = useState<any[]>([]);
-  const [tab, setTab] = useState<'execution' | 'refinement' | 'settings' | 'approvals' | 'notifications' | 'new'>('execution');
+  const [tab, setTab] = useState<'roadmap' | 'execution' | 'refinement' | 'settings' | 'approvals' | 'notifications' | 'new'>('roadmap');
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [liveLogs, setLiveLogs] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
@@ -307,6 +307,13 @@ export function App() {
 
           <div className="tabs">
             <button
+              className={tab === 'roadmap' ? 'active' : ''}
+              onClick={() => setTab('roadmap')}
+              disabled={!projectDetail}
+            >
+              Roadmap & Milestones ({projectDetail?.milestones?.length ?? 0})
+            </button>
+            <button
               className={tab === 'execution' ? 'active' : ''}
               onClick={() => setTab('execution')}
             >
@@ -539,6 +546,182 @@ export function App() {
                 Create Project
               </button>
             </div>
+          )}
+
+          {tab === 'roadmap' && projectDetail && (
+            <>
+              <div className="card">
+                <div className="row" style={{ justifyContent: 'space-between' }}>
+                  <div>
+                    <h2 style={{ margin: 0 }}>Roadmap & Milestones — {projectDetail.project.name}</h2>
+                    <div className="muted">
+                      Claude scans your roadmap/tasks docs and codebase to detect completed vs remaining milestones.
+                      {projectDetail.project.auto_continue_milestones && (
+                        <span className="badge ok" style={{ marginLeft: 8 }}>
+                          DO IT ALL ACTIVE
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="row">
+                    <button
+                      disabled={busy}
+                      onClick={() =>
+                        runAction(async () => {
+                          setBannerSuccess('');
+                          const out = await apiFetch<any>(
+                            `/projects/${projectDetail.project.id}/roadmap/discover`,
+                            { method: 'POST' },
+                          );
+                          setBannerSuccess(
+                            `Detected ${out.milestones?.length ?? 0} milestones from: ${(out.detectedFiles || []).join(', ') || 'repository docs'}`,
+                          );
+                        })
+                      }
+                    >
+                      {busy ? `Scanning (${thinkingSec}s)...` : 'Scan Roadmap with Claude'}
+                    </button>
+                    {projectDetail.project.auto_continue_milestones ? (
+                      <button
+                        className="danger"
+                        disabled={busy}
+                        onClick={() =>
+                          runAction(async () => {
+                            await apiFetch(
+                              `/projects/${projectDetail.project.id}/roadmap/stop-auto`,
+                              { method: 'POST' },
+                            );
+                            setBannerSuccess('Auto-continue stopped (active tasks will finish safely).');
+                          })
+                        }
+                      >
+                        Stop Auto-Continue
+                      </button>
+                    ) : (
+                      <button
+                        className="success"
+                        disabled={busy}
+                        onClick={() =>
+                          runAction(async () => {
+                            setBannerSuccess('');
+                            await apiFetch(
+                              `/projects/${projectDetail.project.id}/roadmap/do-it-all`,
+                              { method: 'POST' },
+                            );
+                            setBannerSuccess(
+                              'Do It All started! Beethoven will run remaining milestones automatically (in parallel where safe).',
+                            );
+                            setTab('execution');
+                          })
+                        }
+                      >
+                        {busy ? `Planning (${thinkingSec}s)...` : 'Do It All (Auto)'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {(projectDetail.milestones || []).length === 0 ? (
+                <div className="card">
+                  <p className="muted">
+                    No milestones scanned yet. Click <strong>Scan Roadmap with Claude</strong> to automatically detect your project's roadmap, completed work, and remaining milestones.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid-2">
+                  <div className="card">
+                    <h4>
+                      Remaining & Active Milestones (
+                      {(projectDetail.milestones || []).filter((m: any) => m.status !== 'completed').length})
+                    </h4>
+                    {(projectDetail.milestones || [])
+                      .filter((m: any) => m.status !== 'completed')
+                      .map((m: any) => {
+                        const mTasks = (projectDetail.tasks || []).filter(
+                          (t: any) => t.milestone === m.milestone_key,
+                        );
+                        const doneTasks = mTasks.filter((t: any) => t.status === 'COMPLETED').length;
+                        return (
+                          <div
+                            key={m.id}
+                            className="card"
+                            style={{ background: '#0d1117', marginBottom: 10 }}
+                          >
+                            <div className="row" style={{ justifyContent: 'space-between' }}>
+                              <div>
+                                <strong>{m.milestone_key}: {m.title}</strong>{' '}
+                                <span className={statusBadgeClass(m.status.toUpperCase())}>
+                                  {m.status}
+                                </span>
+                                {m.parallelizable && (
+                                  <span className="badge info" style={{ marginLeft: 6 }}>
+                                    parallelizable
+                                  </span>
+                                )}
+                              </div>
+                              <button
+                                className="primary"
+                                disabled={busy || m.status === 'in_progress'}
+                                onClick={() =>
+                                  runAction(async () => {
+                                    setBannerSuccess('');
+                                    await apiFetch(
+                                      `/projects/${projectDetail.project.id}/milestones/${encodeURIComponent(m.milestone_key)}/run`,
+                                      { method: 'POST' },
+                                    );
+                                    setBannerSuccess(`Started milestone ${m.milestone_key}!`);
+                                    setTab('execution');
+                                  })
+                                }
+                              >
+                                {m.status === 'in_progress' ? 'Running...' : 'Run This Milestone'}
+                              </button>
+                            </div>
+                            <p dir="auto" className="muted" style={{ margin: '6px 0' }}>
+                              {m.description}
+                            </p>
+                            <div className="muted" style={{ fontSize: 11 }}>
+                              Deps: {(m.dependencies || []).join(', ') || 'None'}
+                              {m.source_doc ? ` | Source: ${m.source_doc}` : ''}
+                              {mTasks.length > 0 ? ` | Tasks: ${doneTasks}/${mTasks.length}` : ''}
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+
+                  <div className="card">
+                    <h4>
+                      Completed Milestones (
+                      {(projectDetail.milestones || []).filter((m: any) => m.status === 'completed').length})
+                    </h4>
+                    {(projectDetail.milestones || [])
+                      .filter((m: any) => m.status === 'completed')
+                      .map((m: any) => (
+                        <div
+                          key={m.id}
+                          className="card"
+                          style={{ background: '#0d1117', borderColor: '#234d2c', marginBottom: 10 }}
+                        >
+                          <div className="row" style={{ justifyContent: 'space-between' }}>
+                            <strong>✓ {m.milestone_key}: {m.title}</strong>
+                            <span className="badge ok">completed</span>
+                          </div>
+                          <p dir="auto" className="muted" style={{ margin: '6px 0' }}>
+                            {m.description}
+                          </p>
+                          {m.source_doc && (
+                            <div className="muted" style={{ fontSize: 11 }}>
+                              Source: {m.source_doc}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                  </div>
+                </div>
+              )}
+            </>
           )}
 
           {tab === 'execution' && projectDetail && (
