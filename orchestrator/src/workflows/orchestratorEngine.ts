@@ -66,6 +66,8 @@ export interface ProjectRow {
   claude_docs_effort: string | null;
   codex_effort: string | null;
   auto_resume_at?: string | null;
+  claude_cooldown_until?: string | null;
+  codex_cooldown_until?: string | null;
   pause_reason?: string | null;
   max_concurrent_workers: number;
   max_review_attempts: number;
@@ -1065,11 +1067,70 @@ export class OrchestratorEngine {
           logger.warn({ err }, 'Periodic lease recovery failed'),
         );
       }
-      // Auto-resume any PAUSED project whose quota reset timer has elapsed
+      const nowIso = new Date().toISOString();
+
+      // Clear expired per-agent cooldowns (Claude / Codex) and notify
+      const expiredClaudeRes = await query<ProjectRow>(
+        `SELECT * FROM projects WHERE claude_cooldown_until IS NOT NULL AND claude_cooldown_until <= $1`,
+        [nowIso],
+      );
+      for (const p of expiredClaudeRes.rows) {
+        logger.info({ projectId: p.id }, 'Claude quota cooldown elapsed — resuming Claude operations');
+        await query(
+          `UPDATE projects
+           SET claude_cooldown_until = NULL,
+               pause_reason = CASE WHEN codex_cooldown_until IS NULL AND auto_resume_at IS NULL THEN NULL ELSE pause_reason END,
+               updated_at = NOW()
+           WHERE id = $1`,
+          [p.id],
+        );
+        eventBus.emitEvent({
+          type: 'project.updated',
+          projectId: p.id,
+          payload: { claudeCooldownUntil: null },
+        });
+        await notificationService.notify({
+          projectId: p.id,
+          eventType: 'quota_auto_resumed',
+          severity: 'info',
+          title: `Claude quota reset — ${p.name} reviews resumed`,
+          message: 'Claude 5-hour cooldown elapsed. Resuming pending reviews and planning automatically.',
+        });
+      }
+
+      const expiredCodexRes = await query<ProjectRow>(
+        `SELECT * FROM projects WHERE codex_cooldown_until IS NOT NULL AND codex_cooldown_until <= $1`,
+        [nowIso],
+      );
+      for (const p of expiredCodexRes.rows) {
+        logger.info({ projectId: p.id }, 'Codex quota cooldown elapsed — resuming Codex operations');
+        await query(
+          `UPDATE projects
+           SET codex_cooldown_until = NULL,
+               pause_reason = CASE WHEN claude_cooldown_until IS NULL AND auto_resume_at IS NULL THEN NULL ELSE pause_reason END,
+               updated_at = NOW()
+           WHERE id = $1`,
+          [p.id],
+        );
+        eventBus.emitEvent({
+          type: 'project.updated',
+          projectId: p.id,
+          payload: { codexCooldownUntil: null },
+        });
+        await notificationService.notify({
+          projectId: p.id,
+          eventType: 'quota_auto_resumed',
+          severity: 'info',
+          title: `Codex quota reset — ${p.name} implementation resumed`,
+          message: 'Codex cooldown elapsed. Resuming queued implementation tasks automatically.',
+        });
+      }
+
+      // Auto-resume any PAUSED project whose full-project quota reset timer has elapsed
       const dueAutoResumeRes = await query<ProjectRow>(
         `SELECT * FROM projects
          WHERE status = 'PAUSED' AND auto_resume_at IS NOT NULL AND auto_resume_at <= $1`,
-        [new Date().toISOString()],
+        [nowIso],
       );
       for (const pausedProj of dueAutoResumeRes.rows) {
         logger.info(
@@ -1146,8 +1207,11 @@ export class OrchestratorEngine {
       }
     }
 
+    const claudeCoolingDown = this.isAgentCoolingDown(project, 'claude');
+    const codexCoolingDown = this.isAgentCoolingDown(project, 'codex');
+
     // In Do-It-All mode, automatically advance to next eligible milestone(s) without waiting for approval
-    if (project.auto_continue_milestones && !this.planningProjects.has(project.id)) {
+    if (project.auto_continue_milestones && !claudeCoolingDown && !this.planningProjects.has(project.id)) {
       const nextMs = this.selectNextEligibleMilestones(allMilestones, project.max_concurrent_workers);
       if (nextMs.length > 0) {
         this.runMilestonesNow(project.id, nextMs).catch((err) => {
@@ -1186,37 +1250,78 @@ export class OrchestratorEngine {
       return;
     }
 
-    const eligible = selectEligibleTasks(
-      allTasks.map((t) => ({
-        id: t.id,
-        taskKey: t.task_key,
-        status: t.status,
-        dependencies: Array.isArray(t.dependencies) ? t.dependencies : [],
-        parallelizable: t.parallelizable,
-        priority: t.priority,
-        allowedFiles: Array.isArray(t.allowed_files) ? t.allowed_files : [],
-        createdAt: new Date(t.created_at).toISOString(),
-      })),
-      project.max_concurrent_workers,
-    );
+    const inFlightStatuses = new Set([
+      'IMPLEMENTING',
+      'VERIFYING',
+      'REVIEWING',
+      'FIXING',
+      'UPDATING_DOCUMENTATION',
+      'COMMITTING',
+      'PUSHING',
+    ]);
+    const activeInFlightCount = allTasks.filter((t) => inFlightStatuses.has(t.status)).length;
+    let remainingSlots = Math.max(0, project.max_concurrent_workers - activeInFlightCount);
 
-    for (const candidate of eligible) {
-      if (this.runningTasks.has(candidate.id)) continue;
-      const acquired = await this.acquireTaskLease(candidate.id);
-      if (!acquired) continue;
+    // 1. If Claude is available, prioritize resuming tasks parked in WAITING_FOR_REVIEW
+    if (!claudeCoolingDown && remainingSlots > 0) {
+      const waitingReview = allTasks.filter((t) => t.status === 'WAITING_FOR_REVIEW');
+      for (const wt of waitingReview) {
+        if (remainingSlots <= 0) break;
+        if (this.runningTasks.has(wt.id)) continue;
+        const acquired = await this.acquireTaskLease(wt.id, 'WAITING_FOR_REVIEW');
+        if (!acquired) continue;
 
-      this.runningTasks.add(candidate.id);
-      this.executeTaskLifecycle(project.id, candidate.id)
-        .catch((err) => {
-          logger.error({ err, projectId: project.id, taskId: candidate.id }, 'Task execution crashed');
-        })
-        .finally(() => {
-          this.runningTasks.delete(candidate.id);
-        });
+        remainingSlots--;
+        this.runningTasks.add(wt.id);
+        this.executeTaskLifecycle(project.id, wt.id)
+          .catch((err) => {
+            logger.error({ err, projectId: project.id, taskId: wt.id }, 'Task review resume crashed');
+          })
+          .finally(() => {
+            this.runningTasks.delete(wt.id);
+          });
+      }
+    }
+
+    // 2. If Codex is available, dispatch new TASK_READY tasks (even while Claude is cooling down!)
+    if (!codexCoolingDown && remainingSlots > 0) {
+      const eligible = selectEligibleTasks(
+        allTasks.map((t) => ({
+          id: t.id,
+          taskKey: t.task_key,
+          status: t.status,
+          dependencies: Array.isArray(t.dependencies) ? t.dependencies : [],
+          parallelizable: t.parallelizable,
+          priority: t.priority,
+          allowedFiles: Array.isArray(t.allowed_files) ? t.allowed_files : [],
+          createdAt: new Date(t.created_at).toISOString(),
+        })),
+        project.max_concurrent_workers,
+      );
+
+      for (const candidate of eligible) {
+        if (remainingSlots <= 0) break;
+        if (this.runningTasks.has(candidate.id)) continue;
+        const acquired = await this.acquireTaskLease(candidate.id, 'TASK_READY');
+        if (!acquired) continue;
+
+        remainingSlots--;
+        this.runningTasks.add(candidate.id);
+        this.executeTaskLifecycle(project.id, candidate.id)
+          .catch((err) => {
+            logger.error({ err, projectId: project.id, taskId: candidate.id }, 'Task execution crashed');
+          })
+          .finally(() => {
+            this.runningTasks.delete(candidate.id);
+          });
+      }
     }
   }
 
-  private async acquireTaskLease(taskId: string): Promise<boolean> {
+  private async acquireTaskLease(
+    taskId: string,
+    expectedStatus: string = 'TASK_READY',
+  ): Promise<boolean> {
     const expiresAt = new Date(Date.now() + config.workerLeaseTtlMs).toISOString();
     const res = await query<{ id: string }>(
       `UPDATE tasks
@@ -1224,10 +1329,10 @@ export class OrchestratorEngine {
            lease_expires_at = $2,
            updated_at = NOW()
        WHERE id = $3
-         AND status = 'TASK_READY'
+         AND status = $4
          AND (lease_owner IS NULL OR lease_expires_at < NOW())
        RETURNING id`,
-      [this.instanceId, expiresAt, taskId],
+      [this.instanceId, expiresAt, taskId, expectedStatus],
     );
     return res.rowCount === 1;
   }
@@ -1319,24 +1424,9 @@ export class OrchestratorEngine {
         ? priorApproved.changed_files
         : [];
       let codexSessionDbId: string | null = task.codex_session_id;
+      const resumeAtReview = task.status === 'WAITING_FOR_REVIEW';
 
       if (!priorApproved) {
-        // 2. IMPLEMENTING (Codex)
-        await this.transitionTask(projectId, taskId, task.status, 'IMPLEMENTING', 'Assigned to Codex worker');
-
-        const implPrompt = buildCodexImplementationPrompt({
-          taskKey: task.task_key,
-          title: task.title,
-          description: task.description,
-          implementationPrompt: task.implementation_prompt,
-          acceptanceCriteria: task.acceptance_criteria,
-          allowedFiles: task.allowed_files,
-          verificationCommands:
-            task.verification_commands.length > 0
-              ? task.verification_commands
-              : project.verification_commands,
-        });
-
         let codexExternalId: string | undefined;
         if (codexSessionDbId) {
           const sess = await query<{ external_session_id: string | null }>(
@@ -1344,42 +1434,62 @@ export class OrchestratorEngine {
             [codexSessionDbId],
           );
           codexExternalId = sess.rows[0]?.external_session_id || undefined;
-        } else {
-          const sessIns = await query<{ id: string }>(
-            `INSERT INTO agent_sessions (project_id, task_id, agent_type, role, working_dir, worktree_path, branch_name, status)
-             VALUES ($1, $2, 'codex', 'implementation', $3, $3, $4, 'active') RETURNING id`,
-            [projectId, taskId, worktreePath, branchName],
-          );
-          codexSessionDbId = sessIns.rows[0].id;
-          await query(`UPDATE tasks SET codex_session_id = $1 WHERE id = $2`, [
-            codexSessionDbId,
+        }
+
+        if (!resumeAtReview) {
+          // 2. IMPLEMENTING (Codex)
+          await this.transitionTask(projectId, taskId, task.status, 'IMPLEMENTING', 'Assigned to Codex worker');
+
+          const implPrompt = buildCodexImplementationPrompt({
+            taskKey: task.task_key,
+            title: task.title,
+            description: task.description,
+            implementationPrompt: task.implementation_prompt,
+            acceptanceCriteria: task.acceptance_criteria,
+            allowedFiles: task.allowed_files,
+            verificationCommands:
+              task.verification_commands.length > 0
+                ? task.verification_commands
+                : project.verification_commands,
+          });
+
+          if (!codexSessionDbId) {
+            const sessIns = await query<{ id: string }>(
+              `INSERT INTO agent_sessions (project_id, task_id, agent_type, role, working_dir, worktree_path, branch_name, status)
+               VALUES ($1, $2, 'codex', 'implementation', $3, $3, $4, 'active') RETURNING id`,
+              [projectId, taskId, worktreePath, branchName],
+            );
+            codexSessionDbId = sessIns.rows[0].id;
+            await query(`UPDATE tasks SET codex_session_id = $1 WHERE id = $2`, [
+              codexSessionDbId,
+              taskId,
+            ]);
+          }
+
+          const implResult = await this.runTrackedAgent({
+            projectId,
             taskId,
-          ]);
-        }
+            sessionId: codexSessionDbId,
+            agentType: 'codex',
+            phase: 'implementing',
+            workingDir: worktreePath,
+            prompt: implPrompt,
+            model: project.codex_model,
+            resumeExternalSessionId: codexExternalId,
+          });
 
-        const implResult = await this.runTrackedAgent({
-          projectId,
-          taskId,
-          sessionId: codexSessionDbId,
-          agentType: 'codex',
-          phase: 'implementing',
-          workingDir: worktreePath,
-          prompt: implPrompt,
-          model: project.codex_model,
-          resumeExternalSessionId: codexExternalId,
-        });
+          if (implResult.sessionId) {
+            codexExternalId = implResult.sessionId;
+            await query(
+              `UPDATE agent_sessions SET external_session_id = $1, last_used_at = NOW(), updated_at = NOW() WHERE id = $2`,
+              [codexExternalId, codexSessionDbId],
+            );
+          }
 
-        if (implResult.sessionId) {
-          codexExternalId = implResult.sessionId;
-          await query(
-            `UPDATE agent_sessions SET external_session_id = $1, last_used_at = NOW(), updated_at = NOW() WHERE id = $2`,
-            [codexExternalId, codexSessionDbId],
-          );
-        }
-
-        if (implResult.status !== 'succeeded') {
-          await this.handleTaskAgentFailure(projectId, taskId, 'IMPLEMENTING', 'codex', implResult);
-          return;
+          if (implResult.status !== 'succeeded') {
+            await this.handleTaskAgentFailure(projectId, taskId, 'IMPLEMENTING', 'codex', implResult);
+            return;
+          }
         }
 
         // 3. VERIFYING -> REVIEWING -> FIXING loop
@@ -1404,6 +1514,20 @@ export class OrchestratorEngine {
             `UPDATE tasks SET last_verification_results = $1::jsonb, updated_at = NOW() WHERE id = $2`,
             [JSON.stringify(verification), taskId],
           );
+
+          // If Claude is currently cooling down (5-hour quota), park task in WAITING_FOR_REVIEW
+          // so Codex is immediately freed to implement other tasks without waiting for Claude!
+          const freshProjForReview = await this.getProject(projectId);
+          if (freshProjForReview && this.isAgentCoolingDown(freshProjForReview, 'claude')) {
+            await this.transitionTask(
+              projectId,
+              taskId,
+              'VERIFYING',
+              'WAITING_FOR_REVIEW',
+              `Implementation & verification finished; waiting for Claude quota reset (${freshProjForReview.claude_cooldown_until})`,
+            );
+            return;
+          }
 
           // 3b. REVIEWING (Claude — read-only, inspecting actual Git diff & test output)
           await this.transitionTask(projectId, taskId, 'VERIFYING', 'REVIEWING', 'Independent Claude code review');
@@ -1688,25 +1812,40 @@ export class OrchestratorEngine {
           return null;
         }
 
-        // 5. UPDATING_DOCUMENTATION (Claude) sequentially on dev_branch
-        await this.transitionTask(
-          projectId,
-          taskId,
-          'COMMITTING',
-          'UPDATING_DOCUMENTATION',
-          'Updating project documentation on development branch after integration',
-        );
-        await this.runClaudeDocsUpdate({
-          project,
-          task: (await this.getTask(taskId))!,
-          worktreePath: project.repo_path,
-          changedFiles: lastChangedFiles,
-          reviewSummary: approvedReviewSummary,
-        });
-        if (gitPolicy.autoCommit) {
-          await gitService.commitWorktreeChanges(
-            project.repo_path,
-            `docs(${task.task_key.toLowerCase()}): update project documentation`,
+        // 5. UPDATING_DOCUMENTATION (Claude) sequentially on dev_branch (skip if Claude is cooling down)
+        const freshProjForDocs = await this.getProject(projectId);
+        if (!freshProjForDocs || !this.isAgentCoolingDown(freshProjForDocs, 'claude')) {
+          await this.transitionTask(
+            projectId,
+            taskId,
+            'COMMITTING',
+            'UPDATING_DOCUMENTATION',
+            'Updating project documentation on development branch after integration',
+          );
+          await this.runClaudeDocsUpdate({
+            project,
+            task: (await this.getTask(taskId))!,
+            worktreePath: project.repo_path,
+            changedFiles: lastChangedFiles,
+            reviewSummary: approvedReviewSummary,
+          });
+          if (gitPolicy.autoCommit) {
+            await gitService.commitWorktreeChanges(
+              project.repo_path,
+              `docs(${task.task_key.toLowerCase()}): update project documentation`,
+            );
+          }
+        } else {
+          logger.info(
+            { projectId, taskId },
+            'Skipping Claude documentation update because Claude is in quota cooldown',
+          );
+          await this.transitionTask(
+            projectId,
+            taskId,
+            'COMMITTING',
+            'UPDATING_DOCUMENTATION',
+            'Skipped docs update while Claude is in quota cooldown',
           );
         }
 
@@ -2060,7 +2199,14 @@ export class OrchestratorEngine {
 
   async resumeProject(projectId: string): Promise<void> {
     await query(
-      `UPDATE projects SET status = 'ACTIVE', auto_resume_at = NULL, pause_reason = NULL, updated_at = NOW() WHERE id = $1`,
+      `UPDATE projects
+       SET status = 'ACTIVE',
+           auto_resume_at = NULL,
+           claude_cooldown_until = NULL,
+           codex_cooldown_until = NULL,
+           pause_reason = NULL,
+           updated_at = NOW()
+       WHERE id = $1`,
       [projectId],
     );
     await query(
@@ -2072,7 +2218,13 @@ export class OrchestratorEngine {
     eventBus.emitEvent({
       type: 'project.updated',
       projectId,
-      payload: { status: 'ACTIVE', autoResumeAt: null, pauseReason: null },
+      payload: {
+        status: 'ACTIVE',
+        autoResumeAt: null,
+        claudeCooldownUntil: null,
+        codexCooldownUntil: null,
+        pauseReason: null,
+      },
     });
     this.tick().catch((err) => logger.error({ err }, 'Resume tick failed'));
   }
@@ -2430,12 +2582,16 @@ export class OrchestratorEngine {
     }
 
     if (result.status === 'rate_limited' || result.status === 'auth_expired') {
+      const nextTaskState =
+        result.status === 'rate_limited' && agentType === 'claude' && fromState === 'REVIEWING'
+          ? 'WAITING_FOR_REVIEW'
+          : 'TASK_READY';
       await this.transitionTask(
         projectId,
         taskId,
         fromState,
-        'TASK_READY',
-        `Paused due to ${agentType} ${result.status}`,
+        nextTaskState,
+        `Paused ${agentType} due to ${result.status}`,
       );
       await this.handleAgentInfrastructureFailure(projectId, taskId, agentType, result);
       return;
@@ -2477,26 +2633,53 @@ export class OrchestratorEngine {
         hour: '2-digit',
         minute: '2-digit',
       });
-      const pauseReason = `${agentType.toUpperCase()} quota limit reached — auto-resuming at ${localResetStr} (${resetInfo.rawHint ? `parsed: ${resetInfo.rawHint}` : '15m fallback'})`;
+      const pauseReason = `${agentType.toUpperCase()} quota limit reached — ${agentType} auto-resuming at ${localResetStr} (${resetInfo.rawHint ? `parsed: ${resetInfo.rawHint}` : '15m fallback'})`;
 
-      await query(
-        `UPDATE projects SET status = 'PAUSED', auto_resume_at = $1, pause_reason = $2, updated_at = NOW() WHERE id = $3`,
-        [resetIso, pauseReason, projectId],
-      );
-      eventBus.emitEvent({
-        type: 'project.updated',
-        projectId,
-        payload: { status: 'PAUSED', autoResumeAt: resetIso, pauseReason },
-      });
-      await this.createApprovalGate({
-        projectId,
-        taskId,
-        gateType: 'rate_limit',
-        title: `${agentType.toUpperCase()} quota limit reached (auto-resume at ${localResetStr})`,
-        description: `Project paused automatically and scheduled to resume automatically at ${resetIso} (${localResetStr}) with no manual approval required. You may also click Resume Now earlier. Details: ${result.errorMessage || ''}`,
-      });
+      if (taskId) {
+        // Per-agent cooldown: keep the project ACTIVE so the OTHER agent (e.g. Codex while Claude cools down) keeps working!
+        const cooldownCol =
+          agentType === 'claude' ? 'claude_cooldown_until' : 'codex_cooldown_until';
+        await query(
+          `UPDATE projects SET ${cooldownCol} = $1, pause_reason = $2, updated_at = NOW() WHERE id = $3`,
+          [resetIso, pauseReason, projectId],
+        );
+        eventBus.emitEvent({
+          type: 'project.updated',
+          projectId,
+          payload: {
+            [agentType === 'claude' ? 'claudeCooldownUntil' : 'codexCooldownUntil']: resetIso,
+            pauseReason,
+          },
+        });
+        await notificationService.notify({
+          projectId,
+          taskId,
+          eventType: 'quota_auto_resume_scheduled',
+          severity: 'warning',
+          title: `${agentType.toUpperCase()} quota reached — cooling down until ${localResetStr}`,
+          message: `Only ${agentType.toUpperCase()} is paused until ${localResetStr}. The other agent continues working automatically.`,
+        });
+      } else {
+        // Non-task call (e.g. manual refinement/planning): pause project with auto-resume timer
+        await query(
+          `UPDATE projects SET status = 'PAUSED', auto_resume_at = $1, pause_reason = $2, updated_at = NOW() WHERE id = $3`,
+          [resetIso, pauseReason, projectId],
+        );
+        eventBus.emitEvent({
+          type: 'project.updated',
+          projectId,
+          payload: { status: 'PAUSED', autoResumeAt: resetIso, pauseReason },
+        });
+        await this.createApprovalGate({
+          projectId,
+          taskId,
+          gateType: 'rate_limit',
+          title: `${agentType.toUpperCase()} quota limit reached (auto-resume at ${localResetStr})`,
+          description: `Project paused automatically and scheduled to resume automatically at ${resetIso} (${localResetStr}) with no manual approval required. You may also click Resume Now earlier. Details: ${result.errorMessage || ''}`,
+        });
+      }
       logger.warn(
-        { projectId, agentType, resetIso, source: resetInfo.source, rawHint: resetInfo.rawHint },
+        { projectId, taskId, agentType, resetIso, source: resetInfo.source, rawHint: resetInfo.rawHint },
         'Quota limit reached — scheduled automatic resume',
       );
     } else if (result.status === 'auth_expired') {
@@ -2514,6 +2697,11 @@ export class OrchestratorEngine {
   // -------------------------------------------------------------------------
   // Helpers
   // -------------------------------------------------------------------------
+
+  private isAgentCoolingDown(project: ProjectRow, agent: 'claude' | 'codex'): boolean {
+    const until = agent === 'claude' ? project.claude_cooldown_until : project.codex_cooldown_until;
+    return Boolean(until && Date.parse(until) > Date.now());
+  }
 
   async getProject(projectId: string): Promise<ProjectRow | null> {
     const res = await query<ProjectRow>(`SELECT * FROM projects WHERE id = $1`, [projectId]);
