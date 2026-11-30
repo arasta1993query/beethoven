@@ -132,6 +132,8 @@ export class ClaudeCliAdapter implements IClaudeAdapter {
       let stdout = '';
       let stderr = '';
       let timedOut = false;
+      let overageBlocked = false;
+      let overageResetsAt: number | null = null;
       let settled = false;
 
       // Pipe prompt via stdin to avoid Linux MAX_ARG_STRLEN (spawn E2BIG) on large diffs/prompts
@@ -208,6 +210,26 @@ export class ClaudeCliAdapter implements IClaudeAdapter {
               }
               return;
             }
+            if (parsed.type === 'rate_limit_event' && parsed.rate_limit_info) {
+              const info = parsed.rate_limit_info as Record<string, any>;
+              const fiveHour = info.unifiedWindows?.five_hour;
+              const hitFiveHourLimit =
+                Boolean(info.isUsingOverage) ||
+                Boolean(info.overageInUse) ||
+                fiveHour?.status === 'rejected' ||
+                (typeof fiveHour?.utilization === 'number' && fiveHour.utilization >= 1) ||
+                (info.rateLimitType === 'five_hour' && info.status === 'rejected');
+              if (hitFiveHourLimit && !overageBlocked) {
+                overageBlocked = true;
+                const rawReset = fiveHour?.resetsAt ?? info.resetsAt;
+                overageResetsAt = typeof rawReset === 'number' ? rawReset : null;
+                stdout += `${rawLine}\n`;
+                options.onStdout?.(redactSecrets(`${rawLine}\n`));
+                child.kill('SIGTERM');
+                setTimeout(() => child.kill('SIGKILL'), 3_000).unref();
+                return;
+              }
+            }
           } catch {
             // Fall through and treat as regular line
           }
@@ -269,6 +291,20 @@ export class ClaudeCliAdapter implements IClaudeAdapter {
             rawStderr: cleanStderr,
             durationMs,
             errorMessage: `Claude CLI timed out after ${timeoutMs}ms`,
+          });
+          return;
+        }
+
+        if (overageBlocked) {
+          resolve({
+            status: 'rate_limited',
+            exitCode: code,
+            sessionId: options.resumeSessionId || options.sessionId,
+            textOutput: '',
+            rawStdout: cleanStdout,
+            rawStderr: cleanStderr,
+            durationMs,
+            errorMessage: `Claude 5-hour quota exhausted — stopped immediately to prevent paid overage/extra-usage credit.${overageResetsAt ? ` "resetsAt": ${overageResetsAt}` : ''}`,
           });
           return;
         }
