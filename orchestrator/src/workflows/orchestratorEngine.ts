@@ -1817,7 +1817,7 @@ export class OrchestratorEngine {
           ? basePrompt
           : `${basePrompt}\n\nYour previous output was not valid JSON matching the schema. Return ONLY valid JSON.`;
 
-      const execOut = await this.runTrackedAgentWithId({
+      let execOut = await this.runTrackedAgentWithId({
         projectId: project.id,
         taskId: task.id,
         sessionId: reviewSessionDbId,
@@ -1832,6 +1832,47 @@ export class OrchestratorEngine {
         jsonSchema: REVIEW_JSON_SCHEMA,
         readOnly: true,
       });
+
+      // If --resume failed because the prior Claude session was never saved (e.g. spawn error/restart),
+      // seamlessly start a fresh Claude review session and update the task record.
+      if (
+        execOut.result.status === 'failed' &&
+        /no\s+conversation\s+found\s+with\s+session\s+id/i.test(
+          `${execOut.result.errorMessage || ''} ${execOut.result.rawStderr}`,
+        )
+      ) {
+        logger.warn(
+          { taskId: task.id, reviewExternalId },
+          'Claude review session not found on disk; starting fresh review session',
+        );
+        const freshExtId = crypto.randomUUID();
+        const freshIns = await query<{ id: string }>(
+          `INSERT INTO agent_sessions (project_id, task_id, agent_type, role, external_session_id, working_dir, worktree_path, status)
+           VALUES ($1, $2, 'claude', 'review', $3, $4, $4, 'active') RETURNING id`,
+          [project.id, task.id, freshExtId, params.worktreePath],
+        );
+        reviewSessionDbId = freshIns.rows[0].id;
+        reviewExternalId = freshExtId;
+        await query(`UPDATE tasks SET claude_review_session_id = $1 WHERE id = $2`, [
+          reviewSessionDbId,
+          task.id,
+        ]);
+
+        execOut = await this.runTrackedAgentWithId({
+          projectId: project.id,
+          taskId: task.id,
+          sessionId: reviewSessionDbId,
+          agentType: 'claude',
+          phase: 'reviewing',
+          workingDir: params.worktreePath,
+          prompt,
+          model: project.claude_model,
+          systemPrompt: CLAUDE_ARCHITECT_SYSTEM_PROMPT,
+          externalSessionId: freshExtId,
+          jsonSchema: REVIEW_JSON_SCHEMA,
+          readOnly: true,
+        });
+      }
 
       if (execOut.result.status !== 'succeeded') {
         await this.handleTaskAgentFailure(
