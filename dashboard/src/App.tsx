@@ -97,7 +97,14 @@ export function App() {
   const [attachSessionId, setAttachSessionId] = useState('');
   const [planInstructions, setPlanInstructions] = useState('');
   const [thinkingSec, setThinkingSec] = useState(0);
+  const [nowTick, setNowTick] = useState(Date.now());
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!projectDetail?.project?.auto_resume_at) return;
+    const t = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [projectDetail?.project?.auto_resume_at]);
 
   useEffect(() => {
     if (!busy) {
@@ -750,6 +757,59 @@ export function App() {
                     )}
                   </div>
                 </div>
+                {projectDetail.project.status === 'PAUSED' && projectDetail.project.auto_resume_at && (() => {
+                  const targetMs = Date.parse(projectDetail.project.auto_resume_at);
+                  const remainSec = Math.max(0, Math.floor((targetMs - nowTick) / 1000));
+                  const hrs = Math.floor(remainSec / 3600);
+                  const mins = Math.floor((remainSec % 3600) / 60);
+                  const secs = remainSec % 60;
+                  const countdown =
+                    hrs > 0
+                      ? `${hrs}h ${mins}m ${secs}s`
+                      : mins > 0
+                        ? `${mins}m ${secs}s`
+                        : `${secs}s`;
+                  return (
+                    <div
+                      style={{
+                        marginTop: 10,
+                        padding: '10px 12px',
+                        borderRadius: 6,
+                        background: '#2a1f0d',
+                        border: '1px solid #d29922',
+                        color: '#f2cc60',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: 12,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <div>
+                        <strong>⏳ Auto-Resume Scheduled:</strong>{' '}
+                        {projectDetail.project.pause_reason || 'Quota limit reached'}
+                        <div style={{ fontSize: 12, opacity: 0.9, marginTop: 2 }}>
+                          Exact resume time:{' '}
+                          <strong>{new Date(targetMs).toLocaleTimeString()}</strong> (in{' '}
+                          <strong>{countdown}</strong>) — no manual approval needed.
+                        </div>
+                      </div>
+                      <button
+                        className="primary"
+                        disabled={busy}
+                        onClick={() =>
+                          runAction(() =>
+                            apiFetch(`/projects/${projectDetail.project.id}/resume`, {
+                              method: 'POST',
+                            }),
+                          )
+                        }
+                      >
+                        Resume Now
+                      </button>
+                    </div>
+                  );
+                })()}
               </div>
 
               {(projectDetail.milestones || []).length === 0 ? (
@@ -951,6 +1011,59 @@ export function App() {
                     )}
                   </div>
                 </div>
+                {projectDetail.project.status === 'PAUSED' && projectDetail.project.auto_resume_at && (() => {
+                  const targetMs = Date.parse(projectDetail.project.auto_resume_at);
+                  const remainSec = Math.max(0, Math.floor((targetMs - nowTick) / 1000));
+                  const hrs = Math.floor(remainSec / 3600);
+                  const mins = Math.floor((remainSec % 3600) / 60);
+                  const secs = remainSec % 60;
+                  const countdown =
+                    hrs > 0
+                      ? `${hrs}h ${mins}m ${secs}s`
+                      : mins > 0
+                        ? `${mins}m ${secs}s`
+                        : `${secs}s`;
+                  return (
+                    <div
+                      style={{
+                        marginTop: 10,
+                        padding: '10px 12px',
+                        borderRadius: 6,
+                        background: '#2a1f0d',
+                        border: '1px solid #d29922',
+                        color: '#f2cc60',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: 12,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <div>
+                        <strong>⏳ Auto-Resume Scheduled:</strong>{' '}
+                        {projectDetail.project.pause_reason || 'Quota limit reached'}
+                        <div style={{ fontSize: 12, opacity: 0.9, marginTop: 2 }}>
+                          Exact resume time:{' '}
+                          <strong>{new Date(targetMs).toLocaleTimeString()}</strong> (in{' '}
+                          <strong>{countdown}</strong>) — no manual approval needed.
+                        </div>
+                      </div>
+                      <button
+                        className="primary"
+                        disabled={busy}
+                        onClick={() =>
+                          runAction(() =>
+                            apiFetch(`/projects/${projectDetail.project.id}/resume`, {
+                              method: 'POST',
+                            }),
+                          )
+                        }
+                      >
+                        Resume Now
+                      </button>
+                    </div>
+                  );
+                })()}
               </div>
 
               {(() => {

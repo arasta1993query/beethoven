@@ -69,6 +69,10 @@ const RATE_LIMIT_PATTERNS = [
   /429\b/,
   /hit\s+your\s+limit/i,
   /limit\s+reached/i,
+  /5[- ]hour\s+limit/i,
+  /five[- ]hour\s+limit/i,
+  /out\s+of\s+extra\s+usage/i,
+  /session\s+limit\s+reached/i,
 ];
 
 const AUTH_EXPIRED_PATTERNS = [

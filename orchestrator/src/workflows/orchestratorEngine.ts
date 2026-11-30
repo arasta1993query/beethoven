@@ -43,6 +43,7 @@ import {
   validateAllowedFilesScope,
   validateVerificationCommand,
 } from '../services/security.js';
+import { parseQuotaResetAt } from '../services/quotaResetParser.js';
 import { extractCoveredTestScenarios } from '../services/testCoverageExtractor.js';
 import { runVerificationCommands } from '../services/verifier.js';
 import { detectDependencyCycle, fileScopesOverlap, selectEligibleTasks } from './scheduler.js';
@@ -64,6 +65,8 @@ export interface ProjectRow {
   claude_effort: string | null;
   claude_docs_effort: string | null;
   codex_effort: string | null;
+  auto_resume_at?: string | null;
+  pause_reason?: string | null;
   max_concurrent_workers: number;
   max_review_attempts: number;
   verification_commands: string[];
@@ -1062,6 +1065,41 @@ export class OrchestratorEngine {
           logger.warn({ err }, 'Periodic lease recovery failed'),
         );
       }
+      // Auto-resume any PAUSED project whose quota reset timer has elapsed
+      const dueAutoResumeRes = await query<ProjectRow>(
+        `SELECT * FROM projects
+         WHERE status = 'PAUSED' AND auto_resume_at IS NOT NULL AND auto_resume_at <= $1`,
+        [new Date().toISOString()],
+      );
+      for (const pausedProj of dueAutoResumeRes.rows) {
+        logger.info(
+          { projectId: pausedProj.id, autoResumeAt: pausedProj.auto_resume_at },
+          'Quota reset timer elapsed — automatically resuming project',
+        );
+        await query(
+          `UPDATE projects SET status = 'ACTIVE', auto_resume_at = NULL, pause_reason = NULL, updated_at = NOW() WHERE id = $1`,
+          [pausedProj.id],
+        );
+        await query(
+          `UPDATE human_approvals
+           SET status = 'approved', resolved_by = 'quota-auto-resume', resolution_note = 'Quota reset timer elapsed', resolved_at = NOW()
+           WHERE project_id = $1 AND gate_type = 'rate_limit' AND status = 'pending'`,
+          [pausedProj.id],
+        );
+        eventBus.emitEvent({
+          type: 'project.updated',
+          projectId: pausedProj.id,
+          payload: { status: 'ACTIVE', autoResumeAt: null, pauseReason: null },
+        });
+        await notificationService.notify({
+          projectId: pausedProj.id,
+          eventType: 'quota_auto_resumed',
+          severity: 'info',
+          title: `Quota reset — ${pausedProj.name} resumed automatically`,
+          message: 'Scheduled quota reset timer elapsed. Continuing autonomous execution.',
+        });
+      }
+
       const projectsRes = await query<ProjectRow>(
         `SELECT * FROM projects WHERE status = 'ACTIVE'`,
       );
@@ -2021,10 +2059,21 @@ export class OrchestratorEngine {
   }
 
   async resumeProject(projectId: string): Promise<void> {
-    await query(`UPDATE projects SET status = 'ACTIVE', updated_at = NOW() WHERE id = $1`, [
+    await query(
+      `UPDATE projects SET status = 'ACTIVE', auto_resume_at = NULL, pause_reason = NULL, updated_at = NOW() WHERE id = $1`,
+      [projectId],
+    );
+    await query(
+      `UPDATE human_approvals
+       SET status = 'approved', resolved_by = 'human', resolution_note = 'Resumed manually', resolved_at = NOW()
+       WHERE project_id = $1 AND gate_type = 'rate_limit' AND status = 'pending'`,
+      [projectId],
+    );
+    eventBus.emitEvent({
+      type: 'project.updated',
       projectId,
-    ]);
-    eventBus.emitEvent({ type: 'project.updated', projectId, payload: { status: 'ACTIVE' } });
+      payload: { status: 'ACTIVE', autoResumeAt: null, pauseReason: null },
+    });
     this.tick().catch((err) => logger.error({ err }, 'Resume tick failed'));
   }
 
@@ -2419,14 +2468,37 @@ export class OrchestratorEngine {
     result: AgentExecutionResult,
   ): Promise<void> {
     if (result.status === 'rate_limited') {
-      await this.pauseProject(projectId);
+      const resetInfo = parseQuotaResetAt(
+        result.rawStdout || '',
+        `${result.rawStderr || ''}\n${result.errorMessage || ''}`,
+      );
+      const resetIso = resetInfo.resetAt.toISOString();
+      const localResetStr = resetInfo.resetAt.toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      const pauseReason = `${agentType.toUpperCase()} quota limit reached — auto-resuming at ${localResetStr} (${resetInfo.rawHint ? `parsed: ${resetInfo.rawHint}` : '15m fallback'})`;
+
+      await query(
+        `UPDATE projects SET status = 'PAUSED', auto_resume_at = $1, pause_reason = $2, updated_at = NOW() WHERE id = $3`,
+        [resetIso, pauseReason, projectId],
+      );
+      eventBus.emitEvent({
+        type: 'project.updated',
+        projectId,
+        payload: { status: 'PAUSED', autoResumeAt: resetIso, pauseReason },
+      });
       await this.createApprovalGate({
         projectId,
         taskId,
         gateType: 'rate_limit',
-        title: `${agentType.toUpperCase()} usage/rate limit reached`,
-        description: `Project paused automatically. Resume once ${agentType} quota resets. Details: ${result.errorMessage || ''}`,
+        title: `${agentType.toUpperCase()} quota limit reached (auto-resume at ${localResetStr})`,
+        description: `Project paused automatically and scheduled to resume automatically at ${resetIso} (${localResetStr}) with no manual approval required. You may also click Resume Now earlier. Details: ${result.errorMessage || ''}`,
       });
+      logger.warn(
+        { projectId, agentType, resetIso, source: resetInfo.source, rawHint: resetInfo.rawHint },
+        'Quota limit reached — scheduled automatic resume',
+      );
     } else if (result.status === 'auth_expired') {
       await this.pauseProject(projectId);
       await this.createApprovalGate({
