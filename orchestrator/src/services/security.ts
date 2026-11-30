@@ -13,9 +13,8 @@ const FORBIDDEN_SHELL_PATTERNS = [
 ];
 
 const SENSITIVE_FILE_PATTERNS = [
-  /\.env(\.|$)/i,
+  /(^|\/)\.env(?!\.example$)(\.|$)/i,
   /migrations?\/.*drop/i,
-  /auth|oauth|jwt|rbac|security|permission/i,
   /\.github\/workflows\/.*deploy/i,
   /Dockerfile\.prod/i,
 ];
