@@ -379,7 +379,7 @@ export function LiveActivityPanel({
         </div>
       )}
 
-      <div style={{ flex: 1, overflowY: 'auto', padding: 14 }}>
+      <div style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', padding: 14 }}>
         {filtered.length === 0 && activeProcesses.length === 0 ? (
           <div className="muted" style={{ textAlign: 'center', marginTop: 40 }}>
             No live activity captured yet. Events appear here automatically while Claude or Codex runs.
@@ -392,6 +392,9 @@ export function LiveActivityPanel({
               style={{
                 padding: '9px 12px',
                 marginBottom: 8,
+                minWidth: 0,
+                maxWidth: '100%',
+                overflow: 'hidden',
                 background:
                   item.status === 'running'
                     ? '#151226'
@@ -410,8 +413,26 @@ export function LiveActivityPanel({
                           : '#30363d',
               }}
             >
-              <div className="row" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
-                <div style={{ fontSize: 13 }}>
+              <div
+                className="row"
+                style={{
+                  justifyContent: 'space-between',
+                  alignItems: 'flex-start',
+                  marginBottom: 4,
+                  minWidth: 0,
+                  flexWrap: 'nowrap',
+                }}
+              >
+                <div
+                  style={{
+                    fontSize: 13,
+                    minWidth: 0,
+                    flex: 1,
+                    whiteSpace: 'pre-wrap',
+                    overflowWrap: 'anywhere',
+                    wordBreak: 'break-word',
+                  }}
+                >
                   {item.status === 'running' ? (
                     <span className="spinner" />
                   ) : (
@@ -425,12 +446,23 @@ export function LiveActivityPanel({
                   </span>
                   <strong>{item.title}</strong>
                 </div>
-                <span className="muted" style={{ fontSize: 11 }}>
+                <span className="muted" style={{ fontSize: 11, flexShrink: 0, marginLeft: 8 }}>
                   {item.status === 'running' ? 'running...' : new Date(item.timestamp).toLocaleTimeString()}
                 </span>
               </div>
               {item.detail && (
-                <pre dir="auto" style={{ margin: '6px 0 0', maxHeight: 240, fontSize: 11 }}>
+                <pre
+                  dir="auto"
+                  style={{
+                    margin: '6px 0 0',
+                    maxHeight: 240,
+                    fontSize: 11,
+                    whiteSpace: 'pre-wrap',
+                    overflowWrap: 'anywhere',
+                    wordBreak: 'break-word',
+                    overflowX: 'hidden',
+                  }}
+                >
                   {item.detail}
                 </pre>
               )}
