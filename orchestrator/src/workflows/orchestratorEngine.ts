@@ -1233,332 +1233,348 @@ export class OrchestratorEngine {
         [worktreePath, branchName, taskId],
       );
 
-      // 2. IMPLEMENTING (Codex)
-      await this.transitionTask(projectId, taskId, task.status, 'IMPLEMENTING', 'Assigned to Codex worker');
+      // Check if this task ALREADY has an approved review (e.g. retried after a merge/approval gate or restart).
+      // If so, skip redundant Codex implementation & Claude re-review and go straight to COMMITTING -> DOCS -> PUSHING!
+      const priorApprovedRes = await query<{ summary: string; changed_files: string[] }>(
+        `SELECT summary, changed_files FROM task_reviews
+         WHERE task_id = $1 AND decision = 'approved'
+         ORDER BY attempt_number DESC LIMIT 1`,
+        [taskId],
+      );
+      const priorApproved = priorApprovedRes.rows[0];
 
-      const implPrompt = buildCodexImplementationPrompt({
-        taskKey: task.task_key,
-        title: task.title,
-        description: task.description,
-        implementationPrompt: task.implementation_prompt,
-        acceptanceCriteria: task.acceptance_criteria,
-        allowedFiles: task.allowed_files,
-        verificationCommands:
-          task.verification_commands.length > 0
-            ? task.verification_commands
-            : project.verification_commands,
-      });
-
+      let approvedReviewSummary = priorApproved?.summary || '';
+      let lastChangedFiles: string[] = Array.isArray(priorApproved?.changed_files)
+        ? priorApproved.changed_files
+        : [];
       let codexSessionDbId: string | null = task.codex_session_id;
-      let codexExternalId: string | undefined;
-      if (codexSessionDbId) {
-        const sess = await query<{ external_session_id: string | null }>(
-          `SELECT external_session_id FROM agent_sessions WHERE id = $1`,
-          [codexSessionDbId],
-        );
-        codexExternalId = sess.rows[0]?.external_session_id || undefined;
-      } else {
-        const sessIns = await query<{ id: string }>(
-          `INSERT INTO agent_sessions (project_id, task_id, agent_type, role, working_dir, worktree_path, branch_name, status)
-           VALUES ($1, $2, 'codex', 'implementation', $3, $3, $4, 'active') RETURNING id`,
-          [projectId, taskId, worktreePath, branchName],
-        );
-        codexSessionDbId = sessIns.rows[0].id;
-        await query(`UPDATE tasks SET codex_session_id = $1 WHERE id = $2`, [
-          codexSessionDbId,
-          taskId,
-        ]);
-      }
 
-      const implResult = await this.runTrackedAgent({
-        projectId,
-        taskId,
-        sessionId: codexSessionDbId,
-        agentType: 'codex',
-        phase: 'implementing',
-        workingDir: worktreePath,
-        prompt: implPrompt,
-        model: project.codex_model,
-        resumeExternalSessionId: codexExternalId,
-      });
+      if (!priorApproved) {
+        // 2. IMPLEMENTING (Codex)
+        await this.transitionTask(projectId, taskId, task.status, 'IMPLEMENTING', 'Assigned to Codex worker');
 
-      if (implResult.sessionId) {
-        codexExternalId = implResult.sessionId;
-        await query(
-          `UPDATE agent_sessions SET external_session_id = $1, last_used_at = NOW(), updated_at = NOW() WHERE id = $2`,
-          [codexExternalId, codexSessionDbId],
-        );
-      }
-
-      if (implResult.status !== 'succeeded') {
-        await this.handleTaskAgentFailure(projectId, taskId, 'IMPLEMENTING', 'codex', implResult);
-        return;
-      }
-
-      // 3. VERIFYING -> REVIEWING -> FIXING loop
-      const maxAttempts = task.max_review_attempts ?? project.max_review_attempts;
-      let approvedReviewSummary = '';
-      let lastChangedFiles: string[] = [];
-
-      while (true) {
-        task = (await this.getTask(taskId))!;
-        if (task.status === 'CANCELLED' || task.status === 'SKIPPED') return;
-
-        // 3a. VERIFYING
-        await this.transitionTask(projectId, taskId, task.status, 'VERIFYING', 'Running verification commands');
-        const commands =
-          task.verification_commands.length > 0
-            ? task.verification_commands
-            : project.verification_commands;
-        const verification = await runVerificationCommands({
-          workingDir: worktreePath,
-          commands,
-          allowedPrefixes: project.allowed_command_prefixes,
-        });
-        await query(
-          `UPDATE tasks SET last_verification_results = $1::jsonb, updated_at = NOW() WHERE id = $2`,
-          [JSON.stringify(verification), taskId],
-        );
-
-        // 3b. REVIEWING (Claude — read-only, inspecting actual Git diff & test output)
-        await this.transitionTask(projectId, taskId, 'VERIFYING', 'REVIEWING', 'Independent Claude code review');
-        const diffSnap = await gitService.collectDiffSnapshot(worktreePath, project.dev_branch);
-        lastChangedFiles = diffSnap.changedFiles;
-        const scopeCheck = validateAllowedFilesScope(diffSnap.changedFiles, task.allowed_files);
-
-        const prevReviewsRes = await query<{
-          attempt_number: number;
-          decision: string;
-          summary: string;
-        }>(
-          `SELECT attempt_number, decision, summary FROM task_reviews WHERE task_id = $1 ORDER BY attempt_number ASC`,
-          [taskId],
-        );
-
-        const attemptNumber = task.review_attempts + 1;
-        const reviewResult = await this.runClaudeReview({
-          project,
-          task,
-          worktreePath,
-          attemptNumber,
-          diffSnap,
-          verification,
-          scopeViolations: scopeCheck.violations,
-          previousReviews: prevReviewsRes.rows.map((r) => ({
-            attemptNumber: r.attempt_number,
-            decision: r.decision,
-            summary: r.summary,
-          })),
+        const implPrompt = buildCodexImplementationPrompt({
+          taskKey: task.task_key,
+          title: task.title,
+          description: task.description,
+          implementationPrompt: task.implementation_prompt,
+          acceptanceCriteria: task.acceptance_criteria,
+          allowedFiles: task.allowed_files,
+          verificationCommands:
+            task.verification_commands.length > 0
+              ? task.verification_commands
+              : project.verification_commands,
         });
 
-        if (!reviewResult) {
-          // Infrastructure failure already escalated inside runClaudeReview
-          return;
-        }
-
-        const { review, executionId } = reviewResult;
-        await query(
-          `INSERT INTO task_reviews (
-            task_id, attempt_number, execution_id, decision, summary, issues,
-            fix_prompt, requires_human_intervention, git_diff, changed_files, verification_results
-          ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10::jsonb,$11::jsonb)`,
-          [
-            taskId,
-            attemptNumber,
-            executionId,
-            review.status,
-            review.summary,
-            JSON.stringify(review.issues),
-            review.fixPrompt || null,
-            review.requiresHumanIntervention,
-            diffSnap.diff,
-            JSON.stringify(diffSnap.changedFiles),
-            JSON.stringify(verification.results),
-          ],
-        );
-        await query(`UPDATE tasks SET review_attempts = $1, updated_at = NOW() WHERE id = $2`, [
-          attemptNumber,
-          taskId,
-        ]);
-
-        if (
-          review.status === 'blocked' ||
-          review.status === 'human_review_required' ||
-          review.requiresHumanIntervention
-        ) {
-          await this.transitionTask(
-            projectId,
-            taskId,
-            'REVIEWING',
-            'AWAITING_HUMAN',
-            `Claude review requested human intervention: ${review.summary}`,
+        let codexExternalId: string | undefined;
+        if (codexSessionDbId) {
+          const sess = await query<{ external_session_id: string | null }>(
+            `SELECT external_session_id FROM agent_sessions WHERE id = $1`,
+            [codexSessionDbId],
           );
-          await this.createApprovalGate({
-            projectId,
+          codexExternalId = sess.rows[0]?.external_session_id || undefined;
+        } else {
+          const sessIns = await query<{ id: string }>(
+            `INSERT INTO agent_sessions (project_id, task_id, agent_type, role, working_dir, worktree_path, branch_name, status)
+             VALUES ($1, $2, 'codex', 'implementation', $3, $3, $4, 'active') RETURNING id`,
+            [projectId, taskId, worktreePath, branchName],
+          );
+          codexSessionDbId = sessIns.rows[0].id;
+          await query(`UPDATE tasks SET codex_session_id = $1 WHERE id = $2`, [
+            codexSessionDbId,
             taskId,
-            gateType: 'human_intervention',
-            title: `Human review required for ${task.task_key}`,
-            description: review.summary,
-            payload: { issues: review.issues, decision: review.status },
-          });
+          ]);
+        }
+
+        const implResult = await this.runTrackedAgent({
+          projectId,
+          taskId,
+          sessionId: codexSessionDbId,
+          agentType: 'codex',
+          phase: 'implementing',
+          workingDir: worktreePath,
+          prompt: implPrompt,
+          model: project.codex_model,
+          resumeExternalSessionId: codexExternalId,
+        });
+
+        if (implResult.sessionId) {
+          codexExternalId = implResult.sessionId;
+          await query(
+            `UPDATE agent_sessions SET external_session_id = $1, last_used_at = NOW(), updated_at = NOW() WHERE id = $2`,
+            [codexExternalId, codexSessionDbId],
+          );
+        }
+
+        if (implResult.status !== 'succeeded') {
+          await this.handleTaskAgentFailure(projectId, taskId, 'IMPLEMENTING', 'codex', implResult);
           return;
         }
 
-        if (review.status === 'rejected') {
-          if (attemptNumber >= maxAttempts) {
+        // 3. VERIFYING -> REVIEWING -> FIXING loop
+        const maxAttempts = task.max_review_attempts ?? project.max_review_attempts;
+
+        while (true) {
+          task = (await this.getTask(taskId))!;
+          if (task.status === 'CANCELLED' || task.status === 'SKIPPED') return;
+
+          // 3a. VERIFYING
+          await this.transitionTask(projectId, taskId, task.status, 'VERIFYING', 'Running verification commands');
+          const commands =
+            task.verification_commands.length > 0
+              ? task.verification_commands
+              : project.verification_commands;
+          const verification = await runVerificationCommands({
+            workingDir: worktreePath,
+            commands,
+            allowedPrefixes: project.allowed_command_prefixes,
+          });
+          await query(
+            `UPDATE tasks SET last_verification_results = $1::jsonb, updated_at = NOW() WHERE id = $2`,
+            [JSON.stringify(verification), taskId],
+          );
+
+          // 3b. REVIEWING (Claude — read-only, inspecting actual Git diff & test output)
+          await this.transitionTask(projectId, taskId, 'VERIFYING', 'REVIEWING', 'Independent Claude code review');
+          const diffSnap = await gitService.collectDiffSnapshot(worktreePath, project.dev_branch);
+          lastChangedFiles = diffSnap.changedFiles;
+          const scopeCheck = validateAllowedFilesScope(diffSnap.changedFiles, task.allowed_files);
+
+          const prevReviewsRes = await query<{
+            attempt_number: number;
+            decision: string;
+            summary: string;
+          }>(
+            `SELECT attempt_number, decision, summary FROM task_reviews WHERE task_id = $1 ORDER BY attempt_number ASC`,
+            [taskId],
+          );
+
+          const attemptNumber = task.review_attempts + 1;
+          const reviewResult = await this.runClaudeReview({
+            project,
+            task,
+            worktreePath,
+            attemptNumber,
+            diffSnap,
+            verification,
+            scopeViolations: scopeCheck.violations,
+            previousReviews: prevReviewsRes.rows.map((r) => ({
+              attemptNumber: r.attempt_number,
+              decision: r.decision,
+              summary: r.summary,
+            })),
+          });
+
+          if (!reviewResult) {
+            return;
+          }
+
+          const { review, executionId } = reviewResult;
+          await query(
+            `INSERT INTO task_reviews (
+              task_id, attempt_number, execution_id, decision, summary, issues,
+              fix_prompt, requires_human_intervention, git_diff, changed_files, verification_results
+            ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10::jsonb,$11::jsonb)`,
+            [
+              taskId,
+              attemptNumber,
+              executionId,
+              review.status,
+              review.summary,
+              JSON.stringify(review.issues),
+              review.fixPrompt || null,
+              review.requiresHumanIntervention,
+              diffSnap.diff,
+              JSON.stringify(diffSnap.changedFiles),
+              JSON.stringify(verification.results),
+            ],
+          );
+          await query(`UPDATE tasks SET review_attempts = $1, updated_at = NOW() WHERE id = $2`, [
+            attemptNumber,
+            taskId,
+          ]);
+
+          if (
+            review.status === 'blocked' ||
+            review.status === 'human_review_required' ||
+            review.requiresHumanIntervention
+          ) {
             await this.transitionTask(
               projectId,
               taskId,
               'REVIEWING',
               'AWAITING_HUMAN',
-              `Exceeded maximum review correction attempts (${maxAttempts})`,
+              `Claude review requested human intervention: ${review.summary}`,
             );
             await this.createApprovalGate({
               projectId,
               taskId,
               gateType: 'human_intervention',
-              title: `${task.task_key} reached max review attempts (${maxAttempts})`,
+              title: `Human review required for ${task.task_key}`,
               description: review.summary,
-              payload: { issues: review.issues, attempts: attemptNumber },
+              payload: { issues: review.issues, decision: review.status },
             });
             return;
           }
 
-          // 3c. FIXING in the SAME Codex session & SAME worktree
-          await this.transitionTask(
-            projectId,
-            taskId,
-            'REVIEWING',
-            'FIXING',
-            `Sending corrective prompt to Codex session (attempt ${attemptNumber}/${maxAttempts})`,
-          );
-
-          const fixPrompt = buildCodexFixPrompt({
-            taskKey: task.task_key,
-            attemptNumber,
-            reviewSummary: review.summary,
-            issues: review.issues,
-            fixPrompt: review.fixPrompt || review.summary,
-          });
-
-          let fixResult = await this.runTrackedAgent({
-            projectId,
-            taskId,
-            sessionId: codexSessionDbId,
-            agentType: 'codex',
-            phase: 'fixing',
-            workingDir: worktreePath,
-            prompt: fixPrompt,
-            model: project.codex_model,
-            resumeExternalSessionId: codexExternalId,
-          });
-
-          // If Codex session resume failed because session is unavailable, mark incident & reconstruct context
-          if (
-            fixResult.status === 'failed' &&
-            codexExternalId &&
-            /session|thread|not\s+found|unavailable/i.test(
-              `${fixResult.errorMessage || ''} ${fixResult.rawStderr}`,
-            )
-          ) {
-            logger.warn(
-              { taskId, codexExternalId },
-              'Codex session unavailable during fix; marking incident and reconstructing context',
-            );
-            await query(
-              `UPDATE agent_sessions SET status = 'unavailable', last_error = $1, updated_at = NOW() WHERE id = $2`,
-              [fixResult.errorMessage || 'Session unavailable during resume', codexSessionDbId],
-            );
-            const previousSessionId: string | null = codexSessionDbId;
-            const newSess: { rows: Array<{ id: string }> } = await query<{ id: string }>(
-              `INSERT INTO agent_sessions (project_id, task_id, agent_type, role, working_dir, worktree_path, branch_name, status, metadata)
-               VALUES ($1, $2, 'codex', 'implementation', $3, $3, $4, 'active', $5::jsonb) RETURNING id`,
-              [
+          if (review.status === 'rejected') {
+            if (attemptNumber >= maxAttempts) {
+              await this.transitionTask(
                 projectId,
                 taskId,
-                worktreePath,
-                branchName,
-                JSON.stringify({ reconstructedFrom: previousSessionId }),
-              ],
-            );
-            codexSessionDbId = newSess.rows[0].id;
-            codexExternalId = undefined;
-            await query(`UPDATE tasks SET codex_session_id = $1 WHERE id = $2`, [
-              codexSessionDbId,
-              taskId,
-            ]);
+                'REVIEWING',
+                'AWAITING_HUMAN',
+                `Exceeded maximum review correction attempts (${maxAttempts})`,
+              );
+              await this.createApprovalGate({
+                projectId,
+                taskId,
+                gateType: 'human_intervention',
+                title: `${task.task_key} reached max review attempts (${maxAttempts})`,
+                description: review.summary,
+                payload: { issues: review.issues, attempts: attemptNumber },
+              });
+              return;
+            }
 
-            const reconstructedPrompt = buildCodexFixPrompt({
+            // 3c. FIXING in the SAME Codex session & SAME worktree
+            await this.transitionTask(
+              projectId,
+              taskId,
+              'REVIEWING',
+              'FIXING',
+              `Sending corrective prompt to Codex session (attempt ${attemptNumber}/${maxAttempts})`,
+            );
+
+            const fixPrompt = buildCodexFixPrompt({
               taskKey: task.task_key,
               attemptNumber,
               reviewSummary: review.summary,
               issues: review.issues,
               fixPrompt: review.fixPrompt || review.summary,
-              reconstructedContext: `Task: ${task.title}\nDescription: ${task.description}\nChanged files so far: ${diffSnap.changedFiles.join(', ')}`,
             });
 
-            fixResult = await this.runTrackedAgent({
+            let fixResult = await this.runTrackedAgent({
               projectId,
               taskId,
               sessionId: codexSessionDbId,
               agentType: 'codex',
               phase: 'fixing',
               workingDir: worktreePath,
-              prompt: reconstructedPrompt,
+              prompt: fixPrompt,
               model: project.codex_model,
+              resumeExternalSessionId: codexExternalId,
             });
-            if (fixResult.sessionId) {
-              codexExternalId = fixResult.sessionId;
-              await query(
-                `UPDATE agent_sessions SET external_session_id = $1, updated_at = NOW() WHERE id = $2`,
-                [codexExternalId, codexSessionDbId],
+
+            if (
+              fixResult.status === 'failed' &&
+              codexExternalId &&
+              /session|thread|not\s+found|unavailable/i.test(
+                `${fixResult.errorMessage || ''} ${fixResult.rawStderr}`,
+              )
+            ) {
+              logger.warn(
+                { taskId, codexExternalId },
+                'Codex session unavailable during fix; marking incident and reconstructing context',
               );
+              await query(
+                `UPDATE agent_sessions SET status = 'unavailable', last_error = $1, updated_at = NOW() WHERE id = $2`,
+                [fixResult.errorMessage || 'Session unavailable during resume', codexSessionDbId],
+              );
+              const previousSessionId: string | null = codexSessionDbId;
+              const newSess: { rows: Array<{ id: string }> } = await query<{ id: string }>(
+                `INSERT INTO agent_sessions (project_id, task_id, agent_type, role, working_dir, worktree_path, branch_name, status, metadata)
+                 VALUES ($1, $2, 'codex', 'implementation', $3, $3, $4, 'active', $5::jsonb) RETURNING id`,
+                [
+                  projectId,
+                  taskId,
+                  worktreePath,
+                  branchName,
+                  JSON.stringify({ reconstructedFrom: previousSessionId }),
+                ],
+              );
+              codexSessionDbId = newSess.rows[0].id;
+              codexExternalId = undefined;
+              await query(`UPDATE tasks SET codex_session_id = $1 WHERE id = $2`, [
+                codexSessionDbId,
+                taskId,
+              ]);
+
+              const reconstructedPrompt = buildCodexFixPrompt({
+                taskKey: task.task_key,
+                attemptNumber,
+                reviewSummary: review.summary,
+                issues: review.issues,
+                fixPrompt: review.fixPrompt || review.summary,
+                reconstructedContext: `Task: ${task.title}\nDescription: ${task.description}\nChanged files so far: ${diffSnap.changedFiles.join(', ')}`,
+              });
+
+              fixResult = await this.runTrackedAgent({
+                projectId,
+                taskId,
+                sessionId: codexSessionDbId,
+                agentType: 'codex',
+                phase: 'fixing',
+                workingDir: worktreePath,
+                prompt: reconstructedPrompt,
+                model: project.codex_model,
+              });
+              if (fixResult.sessionId) {
+                codexExternalId = fixResult.sessionId;
+                await query(
+                  `UPDATE agent_sessions SET external_session_id = $1, updated_at = NOW() WHERE id = $2`,
+                  [codexExternalId, codexSessionDbId],
+                );
+              }
+            }
+
+            if (fixResult.status !== 'succeeded') {
+              await this.handleTaskAgentFailure(projectId, taskId, 'FIXING', 'codex', fixResult);
+              return;
+            }
+
+            continue;
+          }
+
+          // APPROVED! Check sensitive-changes security gate
+          const sensitiveReasons = detectSensitiveChanges(diffSnap.changedFiles, diffSnap.diff);
+          if (sensitiveReasons.length > 0) {
+            const gateOk = await this.hasApprovedGate(projectId, taskId, 'security_gate');
+            if (!gateOk) {
+              await this.transitionTask(
+                projectId,
+                taskId,
+                'REVIEWING',
+                'AWAITING_HUMAN',
+                `Security gate triggered: ${sensitiveReasons.join('; ')}`,
+              );
+              await this.createApprovalGate({
+                projectId,
+                taskId,
+                gateType: 'security_gate',
+                title: `Security approval required for ${task.task_key}`,
+                description: sensitiveReasons.join('\n'),
+                payload: { reasons: sensitiveReasons, changedFiles: diffSnap.changedFiles },
+              });
+              return;
             }
           }
 
-          if (fixResult.status !== 'succeeded') {
-            await this.handleTaskAgentFailure(projectId, taskId, 'FIXING', 'codex', fixResult);
-            return;
-          }
-
-          continue;
+          approvedReviewSummary = review.summary;
+          break;
         }
-
-        // APPROVED! Check sensitive-changes security gate
-        const sensitiveReasons = detectSensitiveChanges(diffSnap.changedFiles, diffSnap.diff);
-        if (sensitiveReasons.length > 0) {
-          const gateOk = await this.hasApprovedGate(projectId, taskId, 'security_gate');
-          if (!gateOk) {
-            await this.transitionTask(
-              projectId,
-              taskId,
-              'REVIEWING',
-              'AWAITING_HUMAN',
-              `Security gate triggered: ${sensitiveReasons.join('; ')}`,
-            );
-            await this.createApprovalGate({
-              projectId,
-              taskId,
-              gateType: 'security_gate',
-              title: `Security approval required for ${task.task_key}`,
-              description: sensitiveReasons.join('\n'),
-              payload: { reasons: sensitiveReasons, changedFiles: diffSnap.changedFiles },
-            });
-            return;
-          }
-        }
-
-        approvedReviewSummary = review.summary;
-        break;
       }
 
       // 4. COMMITTING & INTEGRATING CODE INTO DEV BRANCH FIRST (prevents parallel docs merge conflicts!)
+      const currentState = (await this.getTask(taskId))?.status || 'REVIEWING';
       await this.transitionTask(
         projectId,
         taskId,
-        'REVIEWING',
+        currentState,
         'COMMITTING',
-        'Committing and integrating approved code changes',
+        priorApproved
+          ? 'Resuming already-approved task directly into commit & integration'
+          : 'Committing and integrating approved code changes',
       );
 
       const commitMsg =
