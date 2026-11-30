@@ -12,10 +12,17 @@ export function buildRefinementPrompt(params: {
   projectName: string;
   userMessage: string;
   docsPaths: string[];
+  allowDocEdits?: boolean;
 }): string {
   return [
     `Project: ${params.projectName}`,
-    `Documentation locations to respect and maintain: ${params.docsPaths.join(', ')}`,
+    'MODE: STRICT INTERACTIVE REFINEMENT & DOCUMENTATION ONLY.',
+    'RULES:',
+    '- Discuss requirements, architecture, business logic, trade-offs, and solutions with the user.',
+    params.allowDocEdits !== false
+      ? `- You MAY create or update ONLY documentation files (${params.docsPaths.join(', ')}).`
+      : '- Read-only Q&A mode: do NOT modify any files.',
+    '- NEVER implement application/feature source code, NEVER modify backend/frontend code, NEVER run git commit/push, and NEVER start autonomous implementation.',
     '',
     'User message:',
     params.userMessage,

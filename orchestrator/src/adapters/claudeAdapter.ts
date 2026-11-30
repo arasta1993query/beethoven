@@ -102,6 +102,10 @@ export class ClaudeCliAdapter implements IClaudeAdapter {
       args.push('--model', model);
     }
 
+    if (options.effort && ['low', 'medium', 'high', 'xhigh', 'max'].includes(options.effort)) {
+      args.push('--effort', options.effort);
+    }
+
     if (options.jsonSchema) {
       args.push('--json-schema', JSON.stringify(options.jsonSchema));
     }

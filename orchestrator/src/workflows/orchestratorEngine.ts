@@ -25,6 +25,7 @@ import {
 } from '../schemas/contracts.js';
 import { saveExecutionLogFile } from '../services/executionLogStore.js';
 import { eventBus, logger } from '../services/logger.js';
+import { extractUsageMetrics } from '../services/metricsExtractor.js';
 import { processRegistry } from '../services/processRegistry.js';
 import {
   CLAUDE_ARCHITECT_SYSTEM_PROMPT,
@@ -60,6 +61,9 @@ export interface ProjectRow {
   claude_model: string | null;
   claude_docs_model: string | null;
   codex_model: string | null;
+  claude_effort: string | null;
+  claude_docs_effort: string | null;
+  codex_effort: string | null;
   max_concurrent_workers: number;
   max_review_attempts: number;
   verification_commands: string[];
@@ -430,6 +434,7 @@ export class OrchestratorEngine {
       projectName: project.name,
       userMessage,
       docsPaths: project.docs_paths,
+      allowDocEdits,
     });
 
     const result = await this.runTrackedAgent({
@@ -441,6 +446,7 @@ export class OrchestratorEngine {
       workingDir: project.repo_path,
       prompt,
       model: project.claude_model,
+      effort: project.claude_effort || 'medium',
       systemPrompt: CLAUDE_ARCHITECT_SYSTEM_PROMPT,
       externalSessionId: isNewSession ? requestedSessionId : undefined,
       resumeExternalSessionId: isNewSession ? undefined : session.external_session_id || undefined,
@@ -2165,6 +2171,7 @@ export class OrchestratorEngine {
     workingDir: string;
     prompt: string;
     model?: string | null;
+    effort?: string | null;
     systemPrompt?: string;
     externalSessionId?: string;
     resumeExternalSessionId?: string;
@@ -2185,6 +2192,7 @@ export class OrchestratorEngine {
     workingDir: string;
     prompt: string;
     model?: string | null;
+    effort?: string | null;
     systemPrompt?: string;
     externalSessionId?: string;
     resumeExternalSessionId?: string;
@@ -2192,16 +2200,33 @@ export class OrchestratorEngine {
     readOnly?: boolean;
     allowedTools?: string[];
   }): Promise<{ executionId: string; result: AgentExecutionResult }> {
+    // Automatically resolve project effort level if caller didn't pass one explicitly
+    let resolvedEffort = params.effort ?? null;
+    if (!resolvedEffort) {
+      const proj = await this.getProject(params.projectId);
+      if (proj) {
+        if (params.agentType === 'codex') {
+          resolvedEffort = proj.codex_effort || 'medium';
+        } else if (params.phase === 'documentation') {
+          resolvedEffort = proj.claude_docs_effort || 'low';
+        } else {
+          resolvedEffort = proj.claude_effort || 'medium';
+        }
+      }
+    }
+
     const ins = await query<{ id: string }>(
-      `INSERT INTO agent_executions (project_id, task_id, session_id, agent_type, phase, prompt, status)
-       VALUES ($1, $2, $3, $4, $5, $6, 'running') RETURNING id`,
+      `INSERT INTO agent_executions (project_id, task_id, session_id, agent_type, phase, prompt, model_used, effort_level, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'running') RETURNING id`,
       [
         params.projectId,
         params.taskId,
         params.sessionId,
         params.agentType,
         params.phase,
-        params.prompt,
+        params.prompt.slice(0, 2000),
+        params.model ?? null,
+        resolvedEffort,
       ],
     );
     const executionId = ins.rows[0].id;
@@ -2211,7 +2236,7 @@ export class OrchestratorEngine {
       projectId: params.projectId,
       taskId: params.taskId ?? undefined,
       executionId,
-      payload: { agentType: params.agentType, phase: params.phase },
+      payload: { agentType: params.agentType, phase: params.phase, effort: resolvedEffort },
     });
 
     const adapter = params.agentType === 'claude' ? this.claude : this.codex;
@@ -2222,6 +2247,7 @@ export class OrchestratorEngine {
         sessionId: params.externalSessionId,
         resumeSessionId: params.resumeExternalSessionId,
         model: params.model,
+        effort: resolvedEffort,
         jsonSchema: params.jsonSchema,
         systemPrompt: params.systemPrompt,
         readOnly: params.readOnly,
@@ -2293,11 +2319,15 @@ export class OrchestratorEngine {
       logger.warn({ err, executionId }, 'Failed to write external execution log JSON');
     }
 
+    const usage = extractUsageMetrics(params.agentType, result.rawStdout, params.model);
+
     await query(
       `UPDATE agent_executions
        SET status = $1, exit_code = $2, prompt = $3, raw_stdout = '', raw_stderr = '',
-           parsed_output = $4::jsonb, duration_ms = $5, error_message = $6, log_file_path = $7, finished_at = NOW()
-       WHERE id = $8`,
+           parsed_output = $4::jsonb, duration_ms = $5, error_message = $6, log_file_path = $7,
+           model_used = $8, input_tokens = $9, output_tokens = $10, cached_tokens = $11,
+           total_tokens = $12, cost_usd = $13, finished_at = NOW()
+       WHERE id = $14`,
       [
         result.status,
         result.exitCode,
@@ -2306,6 +2336,12 @@ export class OrchestratorEngine {
         result.durationMs,
         result.errorMessage ?? null,
         logFilePath,
+        usage.modelUsed,
+        usage.inputTokens,
+        usage.outputTokens,
+        usage.cachedTokens,
+        usage.totalTokens,
+        usage.costUsd,
         executionId,
       ],
     );

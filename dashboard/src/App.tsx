@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { apiFetch, connectLiveSocket, getToken, setToken } from './api/client';
+import { AnalyticsPanel, type ProjectAnalytics } from './components/AnalyticsPanel';
 import {
   type ActivityItem,
   LiveActivityPanel,
@@ -39,7 +40,9 @@ export function App() {
   const [projectDetail, setProjectDetail] = useState<any>(null);
   const [notifications, setNotifications] = useState<any[]>([]);
   const [approvals, setApprovals] = useState<any[]>([]);
-  const [tab, setTab] = useState<'roadmap' | 'execution' | 'logs' | 'refinement' | 'settings' | 'approvals' | 'notifications' | 'new'>('roadmap');
+  const [tab, setTab] = useState<'roadmap' | 'execution' | 'analytics' | 'logs' | 'refinement' | 'settings' | 'approvals' | 'notifications' | 'new'>('roadmap');
+  const [analytics, setAnalytics] = useState<ProjectAnalytics | null>(null);
+  const [allowRefineDocEdits, setAllowRefineDocEdits] = useState(true);
   const [dbLogs, setDbLogs] = useState<{ executions: any[]; reviews: any[] }>({
     executions: [],
     reviews: [],
@@ -78,6 +81,9 @@ export function App() {
     claudeModel: '',
     claudeDocsModel: 'sonnet',
     codexModel: '',
+    claudeEffort: 'medium',
+    claudeDocsEffort: 'low',
+    codexEffort: 'medium',
     verificationCommands: '',
     maxConcurrentWorkers: 2,
     maxReviewAttempts: 5,
@@ -153,6 +159,9 @@ export function App() {
     try {
       const detail = await apiFetch<any>(`/projects/${id}`);
       setProjectDetail(detail);
+      apiFetch<ProjectAnalytics>(`/projects/${id}/analytics`)
+        .then((an) => setAnalytics(an))
+        .catch(() => {});
       // Load persisted SQLite agent conversation & execution logs
       try {
         const execData = await apiFetch<{ executions: any[]; reviews: any[] }>(
@@ -263,6 +272,9 @@ export function App() {
         claudeModel: p.claude_model || '',
         claudeDocsModel: p.claude_docs_model || 'sonnet',
         codexModel: p.codex_model || '',
+        claudeEffort: p.claude_effort || 'medium',
+        claudeDocsEffort: p.claude_docs_effort || 'low',
+        codexEffort: p.codex_effort || 'medium',
         verificationCommands: (p.verification_commands || []).join('\n'),
         maxConcurrentWorkers: p.max_concurrent_workers ?? 2,
         maxReviewAttempts: p.max_review_attempts ?? 5,
@@ -422,6 +434,13 @@ export function App() {
               Active Execution
             </button>
             <button
+              className={tab === 'analytics' ? 'active' : ''}
+              onClick={() => setTab('analytics')}
+              disabled={!projectDetail}
+            >
+              Analytics &amp; Cost
+            </button>
+            <button
               className={tab === 'logs' ? 'active' : ''}
               onClick={() => setTab('logs')}
               disabled={!projectDetail}
@@ -431,8 +450,9 @@ export function App() {
             <button
               className={tab === 'refinement' ? 'active' : ''}
               onClick={() => setTab('refinement')}
+              disabled={!projectDetail}
             >
-              Interactive Refinement
+              Refinement Studio (No-Code)
             </button>
             <button
               className={tab === 'settings' ? 'active' : ''}
@@ -1022,6 +1042,16 @@ export function App() {
             </>
           )}
 
+          {tab === 'analytics' && projectDetail && (
+            <AnalyticsPanel
+              projectName={projectDetail.project.name}
+              analytics={analytics}
+              onRefresh={() => {
+                if (selectedProjectId) void refreshProject(selectedProjectId);
+              }}
+            />
+          )}
+
           {tab === 'logs' && projectDetail && (
             <div className="card">
               <div className="row" style={{ justifyContent: 'space-between', marginBottom: 12 }}>
@@ -1199,11 +1229,33 @@ export function App() {
 
           {tab === 'refinement' && projectDetail && (
             <div className="card">
-              <h3>Interactive Refinement with Claude Code — {projectDetail.project.name}</h3>
-              <p className="muted">
-                Discuss requirements, architecture, and docs with Claude. Implementation will NOT
-                start until you generate and explicitly approve the plan.
-              </p>
+              <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+                <div>
+                  <h3 style={{ margin: 0 }}>
+                    Refinement Studio — {projectDetail.project.name}
+                  </h3>
+                  <div className="muted">
+                    Pure Q&amp;A, architecture design, and documentation updates with Claude Code. Never writes feature code or triggers autonomous execution.
+                  </div>
+                </div>
+                <span className="badge ok">NO-CODE SAFE MODE</span>
+              </div>
+
+              <div className="row" style={{ marginBottom: 12, justifyContent: 'space-between' }}>
+                <label style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 13 }}>
+                  <input
+                    type="checkbox"
+                    style={{ width: 'auto' }}
+                    checked={allowRefineDocEdits}
+                    onChange={(e) => setAllowRefineDocEdits(e.target.checked)}
+                  />
+                  Allow Claude to create/update documentation files (<code>docs/</code>, <code>CLAUDE.md</code>, <code>README.md</code>)
+                </label>
+                <span className="muted">
+                  Model: <strong>{projectDetail.project.claude_model || 'default'}</strong> | Effort:{' '}
+                  <strong>{projectDetail.project.claude_effort || 'medium'}</strong>
+                </span>
+              </div>
               <div style={{ maxHeight: 520, overflowY: 'auto', marginBottom: 12 }}>
                 {(projectDetail.refinementMessages || []).map((m: any) => (
                   <div
@@ -1250,6 +1302,7 @@ export function App() {
                         method: 'POST',
                         body: JSON.stringify({
                           message: chatInput,
+                          allowDocEdits: allowRefineDocEdits,
                           attachSessionId: attachSessionId.trim() || undefined,
                         }),
                       });
@@ -1367,6 +1420,39 @@ export function App() {
                     )}
                 </div>
                 <div className="field">
+                  <label>Claude Thinking / Effort Level</label>
+                  <select
+                    value={editProj.claudeEffort}
+                    onChange={(e) => setEditProj({ ...editProj, claudeEffort: e.target.value })}
+                  >
+                    <option value="low">Low (fast, fewer tokens)</option>
+                    <option value="medium">Medium (balanced)</option>
+                    <option value="high">High (deep reasoning)</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label>Claude Docs Thinking / Effort Level</label>
+                  <select
+                    value={editProj.claudeDocsEffort}
+                    onChange={(e) => setEditProj({ ...editProj, claudeDocsEffort: e.target.value })}
+                  >
+                    <option value="low">Low (recommended for docs)</option>
+                    <option value="medium">Medium</option>
+                    <option value="high">High</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label>Codex Thinking / Reasoning Effort Level</label>
+                  <select
+                    value={editProj.codexEffort}
+                    onChange={(e) => setEditProj({ ...editProj, codexEffort: e.target.value })}
+                  >
+                    <option value="low">Low (fast)</option>
+                    <option value="medium">Medium (balanced)</option>
+                    <option value="high">High (complex tasks)</option>
+                  </select>
+                </div>
+                <div className="field">
                   <label>Verification Commands (one per line)</label>
                   <textarea
                     rows={3}
@@ -1439,6 +1525,9 @@ export function App() {
                         claudeModel: safeClaude || null,
                         claudeDocsModel: editProj.claudeDocsModel || 'sonnet',
                         codexModel: safeCodex || null,
+                        claudeEffort: editProj.claudeEffort,
+                        claudeDocsEffort: editProj.claudeDocsEffort,
+                        codexEffort: editProj.codexEffort,
                         maxConcurrentWorkers: editProj.maxConcurrentWorkers,
                         maxReviewAttempts: editProj.maxReviewAttempts,
                         verificationCommands: editProj.verificationCommands

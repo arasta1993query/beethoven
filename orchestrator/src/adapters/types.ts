@@ -10,12 +10,15 @@ export type ExecutionStatus =
   | 'rate_limited'
   | 'auth_expired';
 
+export type EffortLevel = 'low' | 'medium' | 'high';
+
 export interface AgentRunOptions {
   workingDir: string;
   prompt: string;
   sessionId?: string;
   resumeSessionId?: string;
   model?: string | null;
+  effort?: EffortLevel | string | null;
   jsonSchema?: Record<string, unknown>;
   systemPrompt?: string;
   allowedTools?: string[];

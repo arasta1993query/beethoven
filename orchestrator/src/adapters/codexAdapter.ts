@@ -91,6 +91,9 @@ export class CodexCliAdapter implements ICodexAdapter {
       if (!options.readOnly) {
         args.push('-c', 'sandbox_mode="workspace-write"', '-c', 'approval_policy="never"');
       }
+      if (options.effort && ['low', 'medium', 'high'].includes(options.effort)) {
+        args.push('-c', `model_reasoning_effort="${options.effort}"`);
+      }
       if (model) args.push('-m', model);
       if (options.jsonSchema) {
         await fs.writeFile(schemaFile, JSON.stringify(options.jsonSchema), 'utf8');
@@ -105,6 +108,9 @@ export class CodexCliAdapter implements ICodexAdapter {
       } else {
         // --approve-for-me automatically enables the workspace-write sandbox
         args.push('--approve-for-me');
+      }
+      if (options.effort && ['low', 'medium', 'high'].includes(options.effort)) {
+        args.push('-c', `model_reasoning_effort="${options.effort}"`);
       }
       if (model) args.push('-m', model);
       if (options.jsonSchema) {

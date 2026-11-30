@@ -281,13 +281,14 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
     const ins = await query(
       `INSERT INTO projects (
         name, slug, description, repo_path, worktree_root, dev_branch, default_branch,
-        claude_model, claude_docs_model, codex_model, max_concurrent_workers, max_review_attempts,
+        claude_model, claude_docs_model, codex_model, claude_effort, claude_docs_effort, codex_effort,
+        max_concurrent_workers, max_review_attempts,
         verification_commands, allowed_command_prefixes, git_policy, docs_paths
       ) VALUES (
-        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,
-        COALESCE($14::jsonb, '["npm ","pnpm ","yarn ","node ","npx ","dotnet ","flutter ","dart ","pytest","python3 ","go test","cargo ","make "]'::jsonb),
-        COALESCE($15::jsonb, '{"autoCommit":true,"autoPush":true,"featureBranchPrefix":"task/","commitConvention":"conventional","mergeStrategy":"no-ff","allowMainPush":false,"requireHumanApprovalForMerge":false}'::jsonb),
-        COALESCE($16::jsonb, '["docs/","CLAUDE.md","AGENTS.md","README.md"]'::jsonb)
+        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,
+        COALESCE($17::jsonb, '["npm ","pnpm ","yarn ","node ","npx ","dotnet ","flutter ","dart ","pytest","python3 ","go test","cargo ","make "]'::jsonb),
+        COALESCE($18::jsonb, '{"autoCommit":true,"autoPush":true,"featureBranchPrefix":"task/","commitConvention":"conventional","mergeStrategy":"no-ff","allowMainPush":false,"requireHumanApprovalForMerge":false}'::jsonb),
+        COALESCE($19::jsonb, '["docs/","CLAUDE.md","AGENTS.md","README.md"]'::jsonb)
       ) RETURNING *`,
       [
         input.name,
@@ -300,6 +301,9 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
         input.claudeModel ?? null,
         input.claudeDocsModel ?? 'sonnet',
         input.codexModel ?? null,
+        input.claudeEffort ?? 'medium',
+        input.claudeDocsEffort ?? 'low',
+        input.codexEffort ?? 'medium',
         input.maxConcurrentWorkers,
         input.maxReviewAttempts,
         JSON.stringify(input.verificationCommands),
@@ -421,6 +425,214 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
     });
   });
 
+  // Token, duration, and equivalent-cost analytics (per project, milestone, subtask, model, and agent)
+  router.get('/projects/:id/analytics', async (req, res) => {
+    const project = await engine.getProject(req.params.id);
+    if (!project) {
+      res.status(404).json({ error: 'Project not found' });
+      return;
+    }
+
+    const rowsRes = await query<{
+      id: string;
+      task_id: string | null;
+      task_key: string | null;
+      task_title: string | null;
+      milestone: string | null;
+      agent_type: string;
+      phase: string;
+      model_used: string | null;
+      effort_level: string | null;
+      duration_ms: number | null;
+      input_tokens: number;
+      output_tokens: number;
+      cached_tokens: number;
+      total_tokens: number;
+      cost_usd: number;
+      status: string;
+    }>(
+      `SELECT e.id, e.task_id, t.task_key, t.title AS task_title, t.milestone,
+              e.agent_type, e.phase, e.model_used, e.effort_level, e.duration_ms,
+              e.input_tokens, e.output_tokens, e.cached_tokens, e.total_tokens, e.cost_usd, e.status
+       FROM agent_executions e
+       LEFT JOIN tasks t ON t.id = e.task_id
+       WHERE e.project_id = $1`,
+      [project.id],
+    );
+
+    const totals = {
+      runs: 0,
+      durationMs: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedTokens: 0,
+      totalTokens: 0,
+      costUsd: 0,
+    };
+
+    type ModelBreakdown = {
+      model: string;
+      agent: string;
+      runs: number;
+      durationMs: number;
+      totalTokens: number;
+      inputTokens: number;
+      outputTokens: number;
+      costUsd: number;
+    };
+
+    const byAgentMap = new Map<string, { agent: string; runs: number; durationMs: number; totalTokens: number; costUsd: number }>();
+    const byModelMap = new Map<string, ModelBreakdown>();
+    const byTaskMap = new Map<
+      string,
+      {
+        taskKey: string;
+        taskTitle: string;
+        milestone: string;
+        runs: number;
+        durationMs: number;
+        totalTokens: number;
+        costUsd: number;
+        models: Map<string, ModelBreakdown>;
+      }
+    >();
+    const byMilestoneMap = new Map<
+      string,
+      {
+        milestone: string;
+        runs: number;
+        durationMs: number;
+        totalTokens: number;
+        costUsd: number;
+        models: Map<string, ModelBreakdown>;
+      }
+    >();
+
+    const addModelStat = (
+      map: Map<string, ModelBreakdown>,
+      model: string,
+      agent: string,
+      r: { durationMs: number; totalTokens: number; inputTokens: number; outputTokens: number; costUsd: number },
+    ) => {
+      const cur = map.get(model) || {
+        model,
+        agent,
+        runs: 0,
+        durationMs: 0,
+        totalTokens: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+      };
+      cur.runs += 1;
+      cur.durationMs += r.durationMs;
+      cur.totalTokens += r.totalTokens;
+      cur.inputTokens += r.inputTokens;
+      cur.outputTokens += r.outputTokens;
+      cur.costUsd += r.costUsd;
+      map.set(model, cur);
+    };
+
+    for (const row of rowsRes.rows) {
+      const durationMs = Number(row.duration_ms || 0);
+      const inputTokens = Number(row.input_tokens || 0);
+      const outputTokens = Number(row.output_tokens || 0);
+      const cachedTokens = Number(row.cached_tokens || 0);
+      const totalTokens = Number(row.total_tokens || 0);
+      const costUsd = Number(row.cost_usd || 0);
+      const model =
+        row.model_used ||
+        (row.agent_type === 'claude' ? project.claude_model || 'claude-default' : project.codex_model || 'codex-default');
+      const milestone = row.milestone || (row.phase === 'refinement' ? 'Refinement' : 'Planning / Project');
+      const stats = { durationMs, totalTokens, inputTokens, outputTokens, costUsd };
+
+      totals.runs += 1;
+      totals.durationMs += durationMs;
+      totals.inputTokens += inputTokens;
+      totals.outputTokens += outputTokens;
+      totals.cachedTokens += cachedTokens;
+      totals.totalTokens += totalTokens;
+      totals.costUsd += costUsd;
+
+      const ag = byAgentMap.get(row.agent_type) || {
+        agent: row.agent_type,
+        runs: 0,
+        durationMs: 0,
+        totalTokens: 0,
+        costUsd: 0,
+      };
+      ag.runs += 1;
+      ag.durationMs += durationMs;
+      ag.totalTokens += totalTokens;
+      ag.costUsd += costUsd;
+      byAgentMap.set(row.agent_type, ag);
+
+      addModelStat(byModelMap, model, row.agent_type, stats);
+
+      const ms = byMilestoneMap.get(milestone) || {
+        milestone,
+        runs: 0,
+        durationMs: 0,
+        totalTokens: 0,
+        costUsd: 0,
+        models: new Map<string, ModelBreakdown>(),
+      };
+      ms.runs += 1;
+      ms.durationMs += durationMs;
+      ms.totalTokens += totalTokens;
+      ms.costUsd += costUsd;
+      addModelStat(ms.models, model, row.agent_type, stats);
+      byMilestoneMap.set(milestone, ms);
+
+      if (row.task_key) {
+        const tk = byTaskMap.get(row.task_key) || {
+          taskKey: row.task_key,
+          taskTitle: row.task_title || row.task_key,
+          milestone,
+          runs: 0,
+          durationMs: 0,
+          totalTokens: 0,
+          costUsd: 0,
+          models: new Map<string, ModelBreakdown>(),
+        };
+        tk.runs += 1;
+        tk.durationMs += durationMs;
+        tk.totalTokens += totalTokens;
+        tk.costUsd += costUsd;
+        addModelStat(tk.models, model, row.agent_type, stats);
+        byTaskMap.set(row.task_key, tk);
+      }
+    }
+
+    res.json({
+      totals: { ...totals, costUsd: Number(totals.costUsd.toFixed(4)) },
+      byAgent: Array.from(byAgentMap.values()).map((a) => ({ ...a, costUsd: Number(a.costUsd.toFixed(4)) })),
+      byModel: Array.from(byModelMap.values())
+        .map((m) => ({ ...m, costUsd: Number(m.costUsd.toFixed(4)) }))
+        .sort((a, b) => b.costUsd - a.costUsd),
+      byMilestone: Array.from(byMilestoneMap.values()).map((ms) => ({
+        milestone: ms.milestone,
+        runs: ms.runs,
+        durationMs: ms.durationMs,
+        totalTokens: ms.totalTokens,
+        costUsd: Number(ms.costUsd.toFixed(4)),
+        models: Array.from(ms.models.values()).map((m) => ({ ...m, costUsd: Number(m.costUsd.toFixed(4)) })),
+      })),
+      byTask: Array.from(byTaskMap.values())
+        .map((tk) => ({
+          taskKey: tk.taskKey,
+          taskTitle: tk.taskTitle,
+          milestone: tk.milestone,
+          runs: tk.runs,
+          durationMs: tk.durationMs,
+          totalTokens: tk.totalTokens,
+          costUsd: Number(tk.costUsd.toFixed(4)),
+          models: Array.from(tk.models.values()).map((m) => ({ ...m, costUsd: Number(m.costUsd.toFixed(4)) })),
+        }))
+        .sort((a, b) => a.taskKey.localeCompare(b.taskKey)),
+    });
+  });
+
   router.patch('/projects/:id', async (req, res) => {
     const parsed = UpdateProjectSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -443,14 +655,17 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
         claude_model = CASE WHEN $4 = 1 THEN $5 ELSE claude_model END,
         claude_docs_model = CASE WHEN $6 = 1 THEN $7 ELSE claude_docs_model END,
         codex_model = CASE WHEN $8 = 1 THEN $9 ELSE codex_model END,
-        max_concurrent_workers = COALESCE($10, max_concurrent_workers),
-        max_review_attempts = COALESCE($11, max_review_attempts),
-        verification_commands = COALESCE($12::jsonb, verification_commands),
-        allowed_command_prefixes = COALESCE($13::jsonb, allowed_command_prefixes),
-        git_policy = COALESCE($14::jsonb, git_policy),
-        docs_paths = COALESCE($15::jsonb, docs_paths),
+        claude_effort = COALESCE($10, claude_effort),
+        claude_docs_effort = COALESCE($11, claude_docs_effort),
+        codex_effort = COALESCE($12, codex_effort),
+        max_concurrent_workers = COALESCE($13, max_concurrent_workers),
+        max_review_attempts = COALESCE($14, max_review_attempts),
+        verification_commands = COALESCE($15::jsonb, verification_commands),
+        allowed_command_prefixes = COALESCE($16::jsonb, allowed_command_prefixes),
+        git_policy = COALESCE($17::jsonb, git_policy),
+        docs_paths = COALESCE($18::jsonb, docs_paths),
         updated_at = NOW()
-       WHERE id = $16 RETURNING *`,
+       WHERE id = $19 RETURNING *`,
       [
         d.name ?? null,
         d.description ?? null,
@@ -461,6 +676,9 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
         claudeDocsModelVal,
         hasCodexModel ? 1 : 0,
         codexModelVal,
+        d.claudeEffort ?? null,
+        d.claudeDocsEffort ?? null,
+        d.codexEffort ?? null,
         d.maxConcurrentWorkers ?? null,
         d.maxReviewAttempts ?? null,
         d.verificationCommands ? JSON.stringify(d.verificationCommands) : null,
