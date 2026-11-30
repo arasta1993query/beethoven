@@ -37,6 +37,7 @@ export function App() {
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [liveLogs, setLiveLogs] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
+  const [runningMilestoneKey, setRunningMilestoneKey] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState('');
   const [bannerSuccess, setBannerSuccess] = useState('');
 
@@ -642,17 +643,29 @@ export function App() {
                           (t: any) => t.milestone === m.milestone_key,
                         );
                         const doneTasks = mTasks.filter((t: any) => t.status === 'COMPLETED').length;
+                        const activeSubTasks = mTasks.filter((t: any) =>
+                          ['IMPLEMENTING', 'VERIFYING', 'REVIEWING', 'FIXING', 'UPDATING_DOCUMENTATION', 'COMMITTING', 'PUSHING'].includes(
+                            t.status,
+                          ),
+                        );
+                        const isRunning =
+                          m.status === 'in_progress' || runningMilestoneKey === m.milestone_key;
                         return (
                           <div
                             key={m.id}
                             className="card"
-                            style={{ background: '#0d1117', marginBottom: 10 }}
+                            style={{
+                              background: isRunning ? '#151226' : '#0d1117',
+                              borderColor: isRunning ? '#bc8cff' : '#30363d',
+                              marginBottom: 10,
+                            }}
                           >
                             <div className="row" style={{ justifyContent: 'space-between' }}>
                               <div>
+                                {isRunning && <span className="spinner" />}
                                 <strong>{m.milestone_key}: {m.title}</strong>{' '}
                                 <span className={statusBadgeClass(m.status.toUpperCase())}>
-                                  {m.status}
+                                  {isRunning ? 'in_progress' : m.status}
                                 </span>
                                 {m.parallelizable && (
                                   <span className="badge info" style={{ marginLeft: 6 }}>
@@ -662,22 +675,45 @@ export function App() {
                               </div>
                               <button
                                 className="primary"
-                                disabled={busy || m.status === 'in_progress'}
+                                disabled={busy || isRunning}
                                 onClick={() =>
                                   runAction(async () => {
                                     setBannerSuccess('');
-                                    await apiFetch(
-                                      `/projects/${projectDetail.project.id}/milestones/${encodeURIComponent(m.milestone_key)}/run`,
-                                      { method: 'POST' },
-                                    );
-                                    setBannerSuccess(`Started milestone ${m.milestone_key}!`);
-                                    setTab('execution');
+                                    setRunningMilestoneKey(m.milestone_key);
+                                    try {
+                                      await apiFetch(
+                                        `/projects/${projectDetail.project.id}/milestones/${encodeURIComponent(m.milestone_key)}/run`,
+                                        { method: 'POST' },
+                                      );
+                                      setBannerSuccess(`Started milestone ${m.milestone_key}!`);
+                                      setTab('execution');
+                                    } finally {
+                                      setRunningMilestoneKey(null);
+                                    }
                                   })
                                 }
                               >
-                                {m.status === 'in_progress' ? 'Running...' : 'Run This Milestone'}
+                                {isRunning ? (
+                                  <>
+                                    <span className="spinner" />
+                                    {runningMilestoneKey === m.milestone_key
+                                      ? `Planning (${thinkingSec}s)...`
+                                      : 'Running...'}
+                                  </>
+                                ) : (
+                                  'Run This Milestone'
+                                )}
                               </button>
                             </div>
+                            {isRunning && (
+                              <div className="muted" style={{ color: '#bc8cff', marginTop: 6 }}>
+                                {activeSubTasks.length > 0
+                                  ? `Active: ${activeSubTasks.map((t: any) => `${t.task_key} (${t.status})`).join(', ')}`
+                                  : runningMilestoneKey === m.milestone_key
+                                    ? `Claude is generating tasks for ${m.milestone_key}... (${thinkingSec}s)`
+                                    : 'Orchestrating tasks...'}
+                              </div>
+                            )}
                             <p dir="auto" className="muted" style={{ margin: '6px 0' }}>
                               {m.description}
                             </p>

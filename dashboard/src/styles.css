@@ -178,3 +178,18 @@ pre {
 .muted { color: var(--muted); font-size: 12px; }
 .field { margin-bottom: 10px; }
 .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+
+@keyframes beethoven-spin {
+  to { transform: rotate(360deg); }
+}
+.spinner {
+  display: inline-block;
+  width: 13px;
+  height: 13px;
+  border: 2px solid rgba(188, 140, 255, 0.3);
+  border-top-color: var(--purple);
+  border-radius: 50%;
+  animation: beethoven-spin 0.8s linear infinite;
+  vertical-align: -2px;
+  margin-right: 6px;
+}
