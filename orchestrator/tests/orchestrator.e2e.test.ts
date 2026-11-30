@@ -5,6 +5,11 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+// Always isolate E2E tests into a throwaway SQLite DB so `npm test` NEVER touches live data/beethoven.db!
+const testDbPath = path.join(os.tmpdir(), `beethoven-e2e-${process.pid}-${Date.now()}.db`);
+process.env.SQLITE_DB_PATH = testDbPath;
+
 import type { AgentExecutionResult, AgentRunOptions, IClaudeAdapter, ICodexAdapter } from '../src/adapters/types.js';
 import { createApp } from '../src/app.js';
 import { config } from '../src/config/env.js';
@@ -340,6 +345,9 @@ describe('Beethoven End-to-End Acceptance Suite', () => {
     }
     await fs.rm(testRoot, { recursive: true, force: true }).catch(() => {});
     await pool.end();
+    await fs.rm(testDbPath, { force: true }).catch(() => {});
+    await fs.rm(`${testDbPath}-wal`, { force: true }).catch(() => {});
+    await fs.rm(`${testDbPath}-shm`, { force: true }).catch(() => {});
   });
 
   it('executes full refinement -> plan -> parallel worktrees -> reject & same-session fix -> docs -> commit & push -> dependent task -> recovery & rate-limit pause', async () => {

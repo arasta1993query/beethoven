@@ -140,6 +140,7 @@ export class OrchestratorEngine {
   private readonly instanceId: string;
   private pollTimer: NodeJS.Timeout | null = null;
   private ticking = false;
+  private lastRecoveryAt = 0;
   private readonly runningTasks = new Set<string>();
   private readonly planningProjects = new Set<string>();
   private readonly integrationQueues = new Map<string, Promise<void>>();
@@ -1045,6 +1046,13 @@ export class OrchestratorEngine {
     if (this.ticking) return;
     this.ticking = true;
     try {
+      // Periodically recover any tasks with expired leases (e.g. after workstation sleep or worker crash)
+      if (Date.now() - this.lastRecoveryAt > 30_000) {
+        this.lastRecoveryAt = Date.now();
+        await this.recoverInterruptedWork().catch((err) =>
+          logger.warn({ err }, 'Periodic lease recovery failed'),
+        );
+      }
       const projectsRes = await query<ProjectRow>(
         `SELECT * FROM projects WHERE status = 'ACTIVE'`,
       );
