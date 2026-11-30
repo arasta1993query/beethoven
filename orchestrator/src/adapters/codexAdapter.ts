@@ -15,6 +15,126 @@ import {
 
 const execFileAsync = promisify(execFile);
 
+interface CodexQuotaCheck {
+  exhausted: boolean;
+  resetsAt?: number;
+  usedPercent?: number;
+  creditBalance?: string;
+}
+
+/**
+ * Inspects Codex CLI's local session rollout JSONL under ~/.codex/sessions/YYYY/MM/DD
+ * to read the authoritative `rate_limits` telemetry (which `codex exec --json` does not emit to stdout).
+ * Blocks Codex immediately when the 5-hour (or 7-day) included quota hits 100% so paid credits are never consumed.
+ */
+async function checkCodexIncludedQuota(threadId?: string): Promise<CodexQuotaCheck> {
+  try {
+    const sessionsRoot = path.join(os.homedir(), '.codex', 'sessions');
+    const now = new Date();
+    const candidateDirs: string[] = [];
+    for (const dayOffset of [0, -1]) {
+      const d = new Date(now.getTime() + dayOffset * 86_400_000);
+      const y = String(d.getFullYear());
+      const m = String(d.getMonth() + 1).padStart(2, '0');
+      const day = String(d.getDate()).padStart(2, '0');
+      candidateDirs.push(path.join(sessionsRoot, y, m, day));
+    }
+
+    let targetFile: string | null = null;
+    let latestMtime = 0;
+
+    for (const dir of candidateDirs) {
+      let entries: string[];
+      try {
+        entries = await fs.readdir(dir);
+      } catch {
+        continue;
+      }
+      for (const name of entries) {
+        if (!name.endsWith('.jsonl')) continue;
+        const full = path.join(dir, name);
+        if (threadId && name.includes(threadId)) {
+          targetFile = full;
+          break;
+        }
+        if (!threadId) {
+          try {
+            const st = await fs.stat(full);
+            if (st.mtimeMs > latestMtime) {
+              latestMtime = st.mtimeMs;
+              targetFile = full;
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+      if (threadId && targetFile) break;
+    }
+
+    if (!targetFile) return { exhausted: false };
+
+    const fh = await fs.open(targetFile, 'r');
+    try {
+      const st = await fh.stat();
+      const readLen = Math.min(st.size, 96 * 1024);
+      const buf = Buffer.alloc(readLen);
+      await fh.read(buf, 0, readLen, Math.max(0, st.size - readLen));
+      const lines = buf.toString('utf8').split('\n').reverse();
+
+      for (const line of lines) {
+        if (!line.includes('rate_limits')) continue;
+        try {
+          const obj = JSON.parse(line) as any;
+          const rl = obj?.payload?.rate_limits;
+          if (!rl) continue;
+          const primary = rl.primary;
+          const secondary = rl.secondary;
+          const balance = rl.credits?.balance ? String(rl.credits.balance) : undefined;
+          const nowSec = Math.floor(Date.now() / 1000);
+
+          if (
+            primary &&
+            typeof primary.used_percent === 'number' &&
+            primary.used_percent >= 100 &&
+            typeof primary.resets_at === 'number' &&
+            primary.resets_at > nowSec
+          ) {
+            return {
+              exhausted: true,
+              resetsAt: primary.resets_at,
+              usedPercent: primary.used_percent,
+              creditBalance: balance,
+            };
+          }
+          if (
+            secondary &&
+            typeof secondary.used_percent === 'number' &&
+            secondary.used_percent >= 100 &&
+            typeof secondary.resets_at === 'number' &&
+            secondary.resets_at > nowSec
+          ) {
+            return {
+              exhausted: true,
+              resetsAt: secondary.resets_at,
+              usedPercent: secondary.used_percent,
+              creditBalance: balance,
+            };
+          }
+          return { exhausted: false, usedPercent: primary?.used_percent, creditBalance: balance };
+        } catch {
+          // continue
+        }
+      }
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    // Non-fatal; never crash adapter if session dir is inaccessible
+  }
+  return { exhausted: false };
+}
+
 export class CodexCliAdapter implements ICodexAdapter {
   private readonly binaryPath: string;
 
@@ -79,6 +199,25 @@ export class CodexCliAdapter implements ICodexAdapter {
   async run(options: AgentRunOptions): Promise<AgentExecutionResult> {
     const startedAt = Date.now();
     const timeoutMs = options.timeoutMs ?? config.agentTimeoutMs;
+
+    // Pre-flight check: do NOT spawn Codex if the 5-hour (or 7-day) included quota is already at 100%
+    // (otherwise Codex CLI would silently fall back to paid credit balance).
+    if (!config.useOpenAiApiKey) {
+      const preQuota = await checkCodexIncludedQuota(options.resumeSessionId);
+      if (preQuota.exhausted) {
+        return {
+          status: 'rate_limited',
+          exitCode: 0,
+          sessionId: options.resumeSessionId,
+          textOutput: '',
+          rawStdout: '',
+          rawStderr: '',
+          durationMs: Date.now() - startedAt,
+          errorMessage: `Codex 5-hour included quota exhausted (100%) — blocked before launch to protect credit balance${preQuota.creditBalance ? ` ($${preQuota.creditBalance})` : ''}.${preQuota.resetsAt ? ` "resetsAt": ${preQuota.resetsAt}` : ''}`,
+        };
+      }
+    }
+
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'beethoven-codex-'));
     const lastMessageFile = path.join(tmpDir, 'last-message.txt');
     const schemaFile = path.join(tmpDir, 'schema.json');
@@ -124,6 +263,9 @@ export class CodexCliAdapter implements ICodexAdapter {
       let stdout = '';
       let stderr = '';
       let timedOut = false;
+      let overageBlocked = false;
+      let overageResetsAt: number | undefined;
+      let overageBalance: string | undefined;
       let settled = false;
       let detectedSessionId: string | undefined = options.resumeSessionId;
 
@@ -146,6 +288,26 @@ export class CodexCliAdapter implements ICodexAdapter {
         child.kill('SIGTERM');
         setTimeout(() => child.kill('SIGKILL'), 5_000).unref();
       }, timeoutMs);
+
+      // Watchdog: poll Codex's local session rollout JSONL every 3s and stop immediately
+      // if 5-hour included quota reaches 100% so paid credits are never consumed.
+      const quotaWatchdog = !config.useOpenAiApiKey
+        ? setInterval(() => {
+            if (settled || overageBlocked) return;
+            checkCodexIncludedQuota(detectedSessionId)
+              .then((q) => {
+                if (q.exhausted && !settled && !overageBlocked) {
+                  overageBlocked = true;
+                  overageResetsAt = q.resetsAt;
+                  overageBalance = q.creditBalance;
+                  child.kill('SIGTERM');
+                  setTimeout(() => child.kill('SIGKILL'), 3_000).unref();
+                }
+              })
+              .catch(() => {});
+          }, 3_000)
+        : null;
+      quotaWatchdog?.unref();
 
       let lineBuf = '';
       child.stdout.on('data', (chunk: Buffer) => {
@@ -185,6 +347,7 @@ export class CodexCliAdapter implements ICodexAdapter {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (quotaWatchdog) clearInterval(quotaWatchdog);
         await cleanupTmp();
         resolve({
           status: 'failed',
@@ -202,6 +365,7 @@ export class CodexCliAdapter implements ICodexAdapter {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (quotaWatchdog) clearInterval(quotaWatchdog);
 
         let lastMessage = '';
         try {
@@ -225,6 +389,20 @@ export class CodexCliAdapter implements ICodexAdapter {
             rawStderr: cleanStderr,
             durationMs,
             errorMessage: `Codex CLI timed out after ${timeoutMs}ms`,
+          });
+          return;
+        }
+
+        if (overageBlocked) {
+          resolve({
+            status: 'rate_limited',
+            exitCode: code,
+            sessionId: detectedSessionId,
+            textOutput: '',
+            rawStdout: cleanStdout,
+            rawStderr: cleanStderr,
+            durationMs,
+            errorMessage: `Codex 5-hour included quota reached 100% — stopped immediately to protect credit balance${overageBalance ? ` ($${overageBalance})` : ''}.${overageResetsAt ? ` "resetsAt": ${overageResetsAt}` : ''}`,
           });
           return;
         }
