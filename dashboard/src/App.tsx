@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { apiFetch, connectLiveSocket, getToken, setToken } from './api/client';
 import { TaskDetailModal } from './components/TaskDetailModal';
 
@@ -57,6 +57,21 @@ export function App() {
   const [chatInput, setChatInput] = useState('');
   const [attachSessionId, setAttachSessionId] = useState('');
   const [planInstructions, setPlanInstructions] = useState('');
+  const [thinkingSec, setThinkingSec] = useState(0);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!busy) {
+      setThinkingSec(0);
+      return;
+    }
+    const t = setInterval(() => setThinkingSec((s) => s + 1), 1000);
+    return () => clearInterval(t);
+  }, [busy]);
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [projectDetail?.refinementMessages?.length]);
 
   // New project form state
   const [newProj, setNewProj] = useState({
@@ -687,17 +702,27 @@ export function App() {
                 Discuss requirements, architecture, and docs with Claude. Implementation will NOT
                 start until you generate and explicitly approve the plan.
               </p>
-              <div style={{ maxHeight: 360, overflowY: 'auto', marginBottom: 12 }}>
+              <div style={{ maxHeight: 520, overflowY: 'auto', marginBottom: 12 }}>
                 {(projectDetail.refinementMessages || []).map((m: any) => (
                   <div
                     key={m.id}
                     className="card"
                     style={{ background: m.role === 'user' ? '#132238' : '#0d1117' }}
                   >
-                    <div className="muted">{m.role.toUpperCase()}</div>
-                    <div style={{ whiteSpace: 'pre-wrap' }}>{m.content}</div>
+                    <div className="row" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
+                      <span className="muted">{m.role.toUpperCase()}</span>
+                      <span className="muted">{new Date(m.created_at).toLocaleTimeString()}</span>
+                    </div>
+                    <div dir="auto" style={{ whiteSpace: 'pre-wrap' }}>{m.content}</div>
                   </div>
                 ))}
+                {busy && (
+                  <div className="card" style={{ borderColor: '#58a6ff', background: '#101d2f' }}>
+                    <strong>Claude is thinking...</strong>{' '}
+                    <span className="muted">({thinkingSec}s elapsed — Opus responses can take 30–120s)</span>
+                  </div>
+                )}
+                <div ref={chatEndRef} />
               </div>
               <div className="field" style={{ maxWidth: 420 }}>
                 <label>Attach Existing Claude Code Session ID (optional — leave blank for new/current)</label>
@@ -730,7 +755,7 @@ export function App() {
                     })
                   }
                 >
-                  Send to Claude
+                  {busy ? `Waiting (${thinkingSec}s)...` : 'Send to Claude'}
                 </button>
               </div>
 
