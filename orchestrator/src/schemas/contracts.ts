@@ -148,7 +148,6 @@ export const PLAN_JSON_SCHEMA = {
           parallelizable: { type: 'boolean' },
           priority: { type: 'integer' },
           estimatedComplexity: { type: 'string', enum: ['low', 'medium', 'high'] },
-          codexModel: { type: 'string' },
           codexEffort: { type: 'string', enum: ['low', 'medium', 'high'] },
           reviewModel: { type: 'string', enum: ['sonnet', 'opus', 'haiku'] },
           reviewEffort: { type: 'string', enum: ['low', 'medium', 'high'] },

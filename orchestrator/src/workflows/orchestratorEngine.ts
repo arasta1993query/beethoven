@@ -624,7 +624,7 @@ export class OrchestratorEngine {
           t.parallelizable,
           t.priority,
           t.estimatedComplexity,
-          t.codexModel ?? null,
+          null,
           t.codexEffort ?? defaultCodexEffort,
           t.reviewModel ?? defaultReviewModel,
           t.reviewEffort ?? defaultReviewEffort,
