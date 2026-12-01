@@ -65,6 +65,12 @@ export function DashboardTabs({
         Settings
       </button>
       <button
+        className={tab === 'telegram' ? 'active' : ''}
+        onClick={() => onSelectTab('telegram')}
+      >
+        Telegram Bot
+      </button>
+      <button
         className={tab === 'approvals' ? 'active' : ''}
         onClick={() => onSelectTab('approvals')}
       >

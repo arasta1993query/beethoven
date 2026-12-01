@@ -15,6 +15,7 @@ import { COUNCIL_ROLES, councilService } from '../services/councilService.js';
 import { readExecutionLogFile } from '../services/executionLogStore.js';
 import { processRegistry } from '../services/processRegistry.js';
 import { assertAllowedRepoPath, slugify } from '../services/security.js';
+import { telegramBotService } from '../services/telegramBotService.js';
 import type { OrchestratorEngine } from '../workflows/orchestratorEngine.js';
 
 const activeDashboardTokens = new Map<string, number>();
@@ -1066,6 +1067,51 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
 
   router.post('/notifications/:id/read', async (req, res) => {
     await query(`UPDATE notifications SET read_at = NOW() WHERE id = $1`, [req.params.id]);
+    res.json({ ok: true });
+  });
+
+  // --- Telegram Bot Settings & Members ---
+  router.get('/telegram/settings', async (_req, res) => {
+    const state = await telegramBotService.getDashboardState();
+    res.json(state);
+  });
+
+  router.patch('/telegram/settings', async (req, res) => {
+    const { enabled, botToken, notificationsEnabled } = req.body || {};
+    const state = await telegramBotService.saveSettings({
+      enabled: typeof enabled === 'boolean' ? enabled : undefined,
+      botToken: typeof botToken === 'string' ? botToken : undefined,
+      notificationsEnabled:
+        typeof notificationsEnabled === 'boolean' ? notificationsEnabled : undefined,
+    });
+    res.json(state);
+  });
+
+  router.post('/telegram/regenerate-invite', async (_req, res) => {
+    const state = await telegramBotService.regenerateInviteLink();
+    res.json(state);
+  });
+
+  router.patch('/telegram/users/:chatId', async (req, res) => {
+    const { status, role, isAdmin } = req.body || {};
+    if (status !== undefined && !['pending', 'approved', 'rejected'].includes(status)) {
+      res.status(400).json({ error: 'Invalid status' });
+      return;
+    }
+    if (role !== undefined && !['readonly', 'write'].includes(role)) {
+      res.status(400).json({ error: 'Invalid role' });
+      return;
+    }
+    const user = await telegramBotService.updateUser(req.params.chatId, {
+      status,
+      role,
+      isAdmin: typeof isAdmin === 'boolean' ? isAdmin : undefined,
+    });
+    res.json({ user });
+  });
+
+  router.delete('/telegram/users/:chatId', async (req, res) => {
+    await telegramBotService.deleteUser(req.params.chatId);
     res.json({ ok: true });
   });
 

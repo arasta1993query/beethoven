@@ -8,3 +8,4 @@ export { NotificationsPage } from './NotificationsPage';
 export { RefinementPage } from './RefinementPage';
 export { RoadmapPage } from './RoadmapPage';
 export { SettingsPage } from './SettingsPage';
+export { TelegramPage } from './TelegramPage';

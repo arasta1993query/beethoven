@@ -5,6 +5,7 @@ export type DashboardTab =
   | 'logs'
   | 'refinement'
   | 'settings'
+  | 'telegram'
   | 'approvals'
   | 'notifications'
   | 'new';
@@ -21,6 +22,7 @@ const VALID_TABS = new Set<DashboardTab>([
   'logs',
   'refinement',
   'settings',
+  'telegram',
   'approvals',
   'notifications',
   'new',
@@ -33,6 +35,7 @@ export const TAB_TITLES: Record<DashboardTab, string> = {
   logs: 'Agent Logs',
   refinement: 'Refinement Studio',
   settings: 'Project Settings',
+  telegram: 'Telegram Bot',
   approvals: 'Human Approvals',
   notifications: 'Notifications',
   new: 'New Project',
@@ -85,7 +88,7 @@ export function buildRoutePath(projectId: string | null, tab: DashboardTab): str
   if (projectId) {
     return `/projects/${encodeURIComponent(projectId)}/${tab}`;
   }
-  if (tab === 'approvals' || tab === 'notifications') {
+  if (tab === 'approvals' || tab === 'notifications' || tab === 'telegram') {
     return `/${tab}`;
   }
   return '/';

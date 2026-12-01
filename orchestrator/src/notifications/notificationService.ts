@@ -97,7 +97,7 @@ export class NotificationService {
           ? '⚠️'
           : '🔔';
     const text = `${icon} [Beethoven | ${severity.toUpperCase()}]\n${title}\n\n${message}`;
-    await telegramBotService.broadcastToAllowedChats(text.slice(0, 3900));
+    await telegramBotService.broadcastToApprovedUsers(text.slice(0, 3900));
     if (notificationId) {
       await query('UPDATE notifications SET telegram_sent_at = NOW() WHERE id = $1', [
         notificationId,

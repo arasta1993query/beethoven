@@ -20,6 +20,7 @@ import {
   RefinementPage,
   RoadmapPage,
   SettingsPage,
+  TelegramPage,
 } from './pages';
 
 export function App() {
@@ -201,6 +202,13 @@ export function App() {
               modelOptions={data.modelOptions}
               busy={data.busy}
               runAction={data.runAction}
+              setBannerSuccess={data.setBannerSuccess}
+            />
+          )}
+
+          {router.tab === 'telegram' && (
+            <TelegramPage
+              setBannerError={data.setBannerError}
               setBannerSuccess={data.setBannerSuccess}
             />
           )}
