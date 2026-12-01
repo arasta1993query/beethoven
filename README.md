@@ -20,10 +20,12 @@ Built on **Node.js 24** (TypeScript + built-in SQLite WAL) and **React**, runnin
   - Live watchdogs detect when Claude or Codex reaches **100% of its 5-hour included quota** and stop immediately so paid overage credits are never accidentally consumed.
   - **Independent Per-Agent Cooldowns**: If Claude hits its limit, Codex keeps implementing tasks and parks completed work in `WAITING REVIEW`; if Codex hits its limit, Claude keeps reviewing and planning. Both auto-resume automatically at the exact reset time.
   - **Per-Task Smart Model & Effort Routing**: During milestone planning, Claude assigns optimal per-task effort (`low`/`medium`/`high`) and review model (`sonnet` vs `opus`) so routine tasks don't burn expensive quota.
+  - **Token & Context Efficiency**: Atomic task sizing (~5–10 files), compact/quiet test flags, and smart fresh-session fix resets when a task's prior Codex thread exceeds 3M tokens.
 - **Refinement Studio & Multi-Agent Council (No-Code Safe Mode)**:
   - **Solo Refinement**: Safe 1-on-1 Q&A and documentation updates with Claude (never writes feature code).
   - **Multi-Agent Council**: Spin up a structured 3-phase council (**Mastermind**, **Product & UX**, **CTO / Architect**, **QA / Security Critic**, plus optional **UI / Design** and **Domain / Business Researcher**). Agents research your repo and optional reference URLs in parallel (read-only), debate conflicts in 1 focused round, produce executive **Meeting Minutes**, and—only after your approval—generate `docs/` and sync Milestones.
-- **Analytics & Cost Dashboard**: Per-milestone, per-subtask, per-agent, and per-model token, duration, and equivalent USD cost tracking with interactive charts.
+- **Modern Feature-Based Dashboard & Analytics**: Clean dark UI with per-project & per-tab URL routing (`/projects/:id/:tab`, `/telegram`, `/projects/new`), browser Back/Forward support, live streaming activity drawer, and deduplicated **Analytics & Cost** charts separating new input, cached input, and output tokens.
+- **Native Telegram Bot with Multi-User RBAC & Governance**: Control Beethoven remotely over **Long Polling** (no static IP, domain, or open ports required) with pairing invite links, per-project roles (`Read-Only`, `Write`, `Project Admin`, `System Admin`), 2-step approval workflows, and a permanent Audit Log.
 
 ---
 
@@ -88,14 +90,48 @@ beethoven update     # Pull latest changes, rebuild, migrate & restart
 
 ---
 
-## Optional Native Telegram Notifications
+## Remote Control & Team Governance via Telegram (No Static IP Required)
 
-No Docker or n8n required — Beethoven can send Telegram notifications directly from Node.js. Set these in `.env` and restart:
+Beethoven includes a built-in **Telegram Long-Polling Bot** — no static IP, webhook, domain, SSL certificate, or port forwarding needed. Everything stays local on `127.0.0.1:4710` while Beethoven connects outbound to Telegram.
 
-```env
-TELEGRAM_ENABLED=true
-TELEGRAM_BOT_TOKEN=your_bot_token
-TELEGRAM_CHAT_ID=your_chat_id
+### 1. Connect Your Bot from the Dashboard
+
+1. Create a bot with `@BotFather` in Telegram and copy the bot token.
+2. Open the Beethoven Dashboard and click **Telegram Bot** in the top bar (`/telegram`).
+3. Paste your token and click **Save Token** — Beethoven validates it and generates a unique **Pairing Invite Link** (`https://t.me/<your_bot>?start=pair_...`).
+4. Open the invite link in Telegram and press **Start**.
+5. Back in the Dashboard (`/telegram`), approve your account and click **★ Mark as System Admin (Me)**.
+   - Every new account joins as **Pending / Read-Only** by default (even the very first user) until explicitly approved in the Dashboard.
+
+### 2. Per-Project Access Control (RBAC)
+
+For teammates (non-admin accounts), open any project's **Settings → Telegram Access** to assign per-project permissions:
+
+| Role | Scope | Capabilities in Telegram |
+| --- | --- | --- |
+| **Primary System Admin** | All projects | Full access across all projects, Human Approvals, global settings, and optional **Mute All** quiet mode. |
+| **Project Admin** | Specific project | Direct Pause/Resume, start Auto-Refine Council, execute Docs/Roadmap/Re-Refine, approve/reject **Human Approvals** & Write-user requests (cannot mute Human Approvals). |
+| **Write** | Specific project | View `/status` & quotas, submit **Pause/Resume** and **Auto-Refine** requests (requires Project Admin approval), and attach **Notes** to Council Meeting Minutes. |
+| **Read-Only** | Specific project | View `/status` (milestone progress, tasks, remaining Claude & Codex 5h/7d quotas) and inspect pending approvals (no action buttons). |
+| **No Access** | Specific project | Project is completely hidden from this user in Telegram. |
+
+### 3. Governance, Anti-Spam & Audit Trail
+
+- **Zero-Spam Personal Notifications**: General notifications start **OFF** for every user; each member can toggle their own alerts ON/OFF via `/notify` or `/menu`. Primary System Admin also has a **Mute All** toggle; Project Admins always receive Human Approvals and team requests.
+- **2-Step Approval for Write Users**: Pause/Resume and Auto-Refine requests from `Write` users go to Project Admin(s) with **Approve / Reject (with optional reason)** buttons. Once the first admin decides, **First-Decision Lock** updates all other admins' messages automatically.
+- **Collaborative Meeting Minutes**: When a Council round finishes, `Write` users can attach notes to the minutes; Project Admins see all notes with author names and decide whether to **Generate Docs**, **Sync to Roadmap**, or **Re-Refine** with the team's notes.
+- **Permanent Governance & Audit Log**: Every request, approval, rejection (with reason), note, and executive action is stored in SQLite (`telegram_audit_log`) with the actor's name and **role snapshot at decision time**, viewable and filterable in `/telegram`.
+
+### 4. Telegram Bot Commands
+
+```text
+/menu        Interactive control panel (scoped to your role)
+/status      Current milestone progress, remaining tasks/milestones, and Claude & Codex quota
+/approvals   List pending Human Approvals for the selected project
+/pause       Pause active project (or send Pause request for Write users)
+/resume      Resume active project (or send Resume request for Write users)
+/refine      Start Auto-Refine Council (or send Refine request for Write users)
+/notify      Toggle your personal general notifications ON/OFF
 ```
 
 ---
