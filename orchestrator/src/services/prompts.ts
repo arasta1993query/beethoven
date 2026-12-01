@@ -85,6 +85,7 @@ export function buildMultiMilestonePlanningPrompt(params: {
     '- If 2 target milestones (or independent tasks within them) touch NON-OVERLAPPING files/modules, give them distinct non-overlapping allowedFiles and set parallelizable: true with dependencies: [] so Beethoven runs 2 Codex workers in parallel!',
     '- Set each task\'s "milestoneKey" field to the exact milestoneKey it belongs to (e.g., "M2" or "M3").',
     '- Provide thorough, self-contained implementationPrompt instructions, concrete acceptanceCriteria, and valid verificationCommands for each task.',
+    '- TOKEN EFFICIENCY: Keep each task atomic and tightly scoped (~5–10 files, completable in <5 minutes). Split large features or big E2E/acceptance suites into 2 smaller tasks to avoid O(N²) context cache growth.',
     '- SMART QUOTA ROUTING: For every task, set optimal per-task model & effort fields to conserve 5-hour quota without hurting quality:',
     '  * codexEffort: "low" for routine UI/CRUD/wiring/tests/config, "medium" for complex feature/sync/security modules. Avoid "high" (it uses ~4x more quota and risks timeouts).',
     '  * reviewModel: "sonnet" for low/medium routine tasks (~5x cheaper), "opus" ONLY for high-complexity/security/core-architecture tasks.',
@@ -111,7 +112,7 @@ export function buildPlanningPrompt(params: {
     params.additionalInstructions ? `Additional instructions:\n${params.additionalInstructions}` : '',
     '',
     'Requirements for the task breakdown:',
-    '- Break the milestone into atomic, verifiable tasks with clear dependencies (using taskId references).',
+    '- Break the milestone into atomic, verifiable tasks (~5–10 files each, <5 minutes) with clear dependencies (using taskId references). Split large features so agent context stays compact.',
     '- Mark independent tasks with non-overlapping file scopes as parallelizable: true.',
     '- Specify allowedFiles when possible so parallel workers do not collide.',
     '- Provide concrete acceptanceCriteria and verificationCommands that match the project stack.',
@@ -156,6 +157,7 @@ export function buildCodexImplementationPrompt(params: {
     '- Do NOT run git push or switch branches; the orchestrator handles commits, merges, and pushes.',
     '- SDK caches (Flutter/Dart pub-cache, NuGet, npm, Gradle) and TMPDIR are directly writable — NEVER copy SDKs into /tmp or create temporary SDK clones.',
     '- Run flutter/dart commands sequentially (e.g. `flutter analyze && flutter test`), NEVER concurrently in parallel (`&` or `Promise.all`), to avoid engine.stamp lock races.',
+    '- Keep command output lean: use compact/quiet flags (e.g. `dotnet test --verbosity minimal`, `flutter test --reporter compact`, `npm test -- --silent`) and only inspect detailed logs on failure.',
     '- Write or update focused tests to cover your changes.',
     '- Summarize what you changed and the verification results.',
   ]
@@ -184,7 +186,7 @@ export function buildCodexFixPrompt(params: {
     'Corrective Instructions from Architect (Claude):',
     params.fixPrompt,
     '',
-    'Apply these fixes in the current worktree, add regression tests if needed, run verification commands, and do NOT run git push.',
+    'Apply these fixes in the current worktree, add regression tests if needed, run verification commands with compact/quiet output flags, and do NOT run git push.',
   ]
     .filter(Boolean)
     .join('\n');

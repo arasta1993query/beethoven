@@ -1722,18 +1722,38 @@ export class OrchestratorEngine {
               `Sending corrective prompt to Codex session (attempt ${attemptNumber}/${maxAttempts})`,
             );
 
+            // Smart context reset: if the prior Codex execution on this task grew very large (>= 3M tokens),
+            // start a fresh lightweight fix session instead of resuming a bloated multi-million-token thread.
+            const lastCodexTokRes = await query<{ total_tokens: number }>(
+              `SELECT total_tokens FROM agent_executions
+               WHERE task_id = $1 AND agent_type = 'codex' AND total_tokens > 0
+               ORDER BY started_at DESC LIMIT 1`,
+              [taskId],
+            );
+            const lastCodexTokens = Number(lastCodexTokRes.rows[0]?.total_tokens || 0);
+            const useFreshFixSession = lastCodexTokens >= 3_000_000;
+            if (useFreshFixSession) {
+              logger.info(
+                { taskId, lastCodexTokens },
+                'Prior Codex session exceeded 3M tokens — using fresh lightweight session for review fix',
+              );
+            }
+
             const fixPrompt = buildCodexFixPrompt({
               taskKey: task.task_key,
               attemptNumber,
               reviewSummary: review.summary,
               issues: review.issues,
               fixPrompt: review.fixPrompt || review.summary,
+              reconstructedContext: useFreshFixSession
+                ? `Task: ${task.title}\nChanged files in this worktree: ${diffSnap.changedFiles.slice(0, 25).join(', ')}\nInspect only the files mentioned in the issues above and apply targeted fixes.`
+                : undefined,
             });
 
             let fixResult = await this.runTrackedAgent({
               projectId,
               taskId,
-              sessionId: codexSessionDbId,
+              sessionId: useFreshFixSession ? null : codexSessionDbId,
               agentType: 'codex',
               phase: 'fixing',
               workingDir: worktreePath,
@@ -1741,10 +1761,16 @@ export class OrchestratorEngine {
               model: task.codex_model || project.codex_model,
               effort: 'low',
               tmpDir: taskTmpDir,
-              resumeExternalSessionId: codexExternalId,
+              resumeExternalSessionId: useFreshFixSession ? undefined : codexExternalId,
             });
 
+            if (useFreshFixSession && fixResult.sessionId) {
+              codexExternalId = fixResult.sessionId;
+              codexSessionDbId = null;
+            }
+
             if (
+              !useFreshFixSession &&
               fixResult.status === 'failed' &&
               codexExternalId &&
               /session|thread|not\s+found|unavailable/i.test(
