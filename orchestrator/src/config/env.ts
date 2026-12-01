@@ -1,4 +1,5 @@
 import dotenv from 'dotenv';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -57,7 +58,7 @@ export interface AppConfig {
 
 export function loadConfig(): AppConfig {
   const allowedRootsRaw =
-    process.env.ALLOWED_REPO_ROOTS || '/home/alireza:/tmp/beethoven-tests';
+    process.env.ALLOWED_REPO_ROOTS || `${os.homedir()}:/tmp/beethoven-tests`;
 
   return {
     port: parseIntEnv('ORCHESTRATOR_PORT', 4710),

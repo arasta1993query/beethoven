@@ -202,7 +202,6 @@ CREATED_NEW_ENV=false
 GENERATED_PASS=""
 if [ ! -f "$ROOT_DIR/.env" ]; then
   API_TOKEN="$(openssl rand -hex 24)"
-  N8N_KEY="$(openssl rand -hex 20)"
   if [ -t 0 ]; then
     read -r -p "Choose Dashboard password (press Enter to auto-generate): " CUSTOM_PASS
   else
@@ -220,12 +219,13 @@ ORCHESTRATOR_PORT=4710
 ORCHESTRATOR_HOST=127.0.0.1
 ORCHESTRATOR_API_TOKEN=${API_TOKEN}
 
-DASHBOARD_USERNAME=admin
-DASHBOARD_PASSWORD=${GENERATED_PASS}
+DASHBOARD_ADMIN_USER=admin
+DASHBOARD_ADMIN_PASSWORD=${GENERATED_PASS}
 
 SQLITE_DB_PATH=${ROOT_DIR}/data/beethoven.db
 WORKTREE_BASE_DIR=${ROOT_DIR}/data/worktrees
-ALLOWED_REPO_ROOTS=${HOME}
+LOG_DIR=${ROOT_DIR}/logs
+ALLOWED_REPO_ROOTS=${HOME}:/tmp/beethoven-tests
 
 CLAUDE_CLI_PATH=${CLAUDE_BIN}
 CODEX_CLI_PATH=${CODEX_BIN}
@@ -237,7 +237,10 @@ MAX_CONCURRENT_CLAUDE_EXECUTIONS=1
 AGENT_TIMEOUT_MS=900000
 VERIFICATION_TIMEOUT_MS=300000
 
-N8N_ENCRYPTION_KEY=${N8N_KEY}
+# Optional native Telegram notifications (Node.js direct)
+TELEGRAM_ENABLED=false
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_CHAT_ID=
 EOF
   chmod 600 "$ROOT_DIR/.env"
   CREATED_NEW_ENV=true
@@ -258,13 +261,30 @@ info "Installing & building dashboard..."
 (cd "$ROOT_DIR/dashboard" && npm install && npm run build)
 ok "Dashboard built."
 
-# Optional n8n startup if Docker is available
-if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-  info "Docker detected — starting optional local n8n container..."
-  docker compose up -d n8n >/dev/null 2>&1 || warn "Could not start optional n8n container (Beethoven works fine without it)."
-else
-  info "Docker not running/installed — skipping optional n8n (Beethoven runs natively on SQLite)."
-fi
+# Install global `beethoven` CLI wrapper in ~/.local/bin/beethoven
+mkdir -p "$HOME/.local/bin"
+cat > "$HOME/.local/bin/beethoven" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+BEETHOVEN_HOME="${ROOT_DIR}"
+CMD="\${1:-status}"
+shift || true
+case "\$CMD" in
+  start)    exec "\$BEETHOVEN_HOME/scripts/start.sh" "\$@" ;;
+  stop)     exec "\$BEETHOVEN_HOME/scripts/stop.sh" "\$@" ;;
+  restart)  exec "\$BEETHOVEN_HOME/scripts/restart.sh" "\$@" ;;
+  status)   exec "\$BEETHOVEN_HOME/scripts/status.sh" "\$@" ;;
+  logs)     exec "\$BEETHOVEN_HOME/scripts/logs.sh" "\$@" ;;
+  update)   exec "\$BEETHOVEN_HOME/scripts/update.sh" "\$@" ;;
+  setup)    exec "\$BEETHOVEN_HOME/setup.sh" "\$@" ;;
+  *)
+    echo "Usage: beethoven {start|stop|restart|status|logs|update|setup}"
+    exit 1
+    ;;
+esac
+EOF
+chmod +x "$HOME/.local/bin/beethoven"
+ok "Installed global CLI command: beethoven (start|stop|restart|status|logs|update)"
 
 # -----------------------------------------------------------------------------
 # 8. Configure Native Auto-Start Service (Linux systemd / macOS launchd)
@@ -388,7 +408,7 @@ else
 fi
 
 echo "  Dashboard URL : http://localhost:${PORT}"
-echo "  Username      : ${DASHBOARD_USERNAME:-admin}"
+echo "  Username      : ${DASHBOARD_ADMIN_USER:-admin}"
 if [ "$CREATED_NEW_ENV" = "true" ]; then
   echo "  Password      : ${GENERATED_PASS}"
   echo "  (Saved in ${ROOT_DIR}/.env — keep this file private!)"
@@ -396,8 +416,9 @@ else
   echo "  Password      : (stored in ${ROOT_DIR}/.env)"
 fi
 echo ""
-echo "Useful commands:"
-echo "  ./scripts/status.sh   - Check status"
-echo "  ./scripts/logs.sh     - Tail live logs"
-echo "  ./scripts/restart.sh  - Restart Beethoven"
-echo "  ./scripts/stop.sh     - Stop Beethoven"
+echo "Useful commands (from anywhere):"
+echo "  beethoven status   - Check status"
+echo "  beethoven logs     - Tail live logs"
+echo "  beethoven restart  - Restart Beethoven"
+echo "  beethoven stop     - Stop Beethoven"
+echo "  beethoven update   - Pull latest & rebuild"

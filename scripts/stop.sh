@@ -33,6 +33,4 @@ if [ -f "$PID_FILE" ]; then
   rm -f "$PID_FILE"
 fi
 
-echo "Stopping Beethoven n8n container..."
-docker compose stop n8n 2>/dev/null || true
 echo "All Beethoven services stopped cleanly."

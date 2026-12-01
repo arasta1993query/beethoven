@@ -597,7 +597,7 @@ export function App() {
                   <input
                     value={newProj.repoPath}
                     onChange={(e) => setNewProj({ ...newProj, repoPath: e.target.value })}
-                    placeholder="/home/alireza/MyProject/my-repo"
+                    placeholder="/path/to/your/project-repo"
                   />
                 </div>
                 <div className="field">

@@ -1,19 +1,17 @@
 [Unit]
 Description=Beethoven AI Software Development Orchestrator
-After=network.target docker.service
+After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/alireza/MyProject/Beethoven/orchestrator
-Environment=PATH=/home/alireza/development/flutter/bin:/home/alireza/.pub-cache/bin:/home/alireza/.local/bin:/home/alireza/.dotnet/tools:/opt/android-studio/jbr/bin:/home/alireza/Android/Sdk/platform-tools:/home/alireza/Android/Sdk/cmdline-tools/latest/bin:/home/alireza/.bun/bin:/usr/local/bin:/usr/bin:/bin
-Environment=ANDROID_HOME=/home/alireza/Android/Sdk
-Environment=JAVA_HOME=/opt/android-studio/jbr
-EnvironmentFile=/home/alireza/MyProject/Beethoven/.env
-ExecStart=/usr/local/bin/node /home/alireza/MyProject/Beethoven/orchestrator/dist/index.js
+WorkingDirectory=__ROOT_DIR__/orchestrator
+Environment=PATH=__PATH__
+EnvironmentFile=__ROOT_DIR__/.env
+ExecStart=__NODE_BIN__ __ROOT_DIR__/orchestrator/dist/index.js
 Restart=always
 RestartSec=5
-StandardOutput=append:/home/alireza/MyProject/Beethoven/logs/orchestrator.log
-StandardError=append:/home/alireza/MyProject/Beethoven/logs/orchestrator.err.log
+StandardOutput=append:__ROOT_DIR__/logs/orchestrator.log
+StandardError=append:__ROOT_DIR__/logs/orchestrator.err.log
 
 [Install]
 WantedBy=default.target

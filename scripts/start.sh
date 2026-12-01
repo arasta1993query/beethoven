@@ -63,11 +63,6 @@ if port_in_use "$PORT"; then
   done
 fi
 
-if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-  echo "Starting optional local n8n (SQLite)..."
-  ORCHESTRATOR_PORT="$PORT" docker compose up -d n8n || true
-fi
-
 echo "Ensuring SQLite migrations are up to date..."
 (cd "$ROOT_DIR/orchestrator" && npm run migrate >/dev/null)
 
@@ -102,7 +97,6 @@ echo ""
 echo "Beethoven is running locally!"
 echo "  Orchestrator PID : $NEW_PID"
 echo "  Dashboard URL    : http://localhost:${PORT}"
-echo "  n8n URL          : http://localhost:${N8N_HOST_PORT:-5678}"
 echo "  SQLite Database  : ${SQLITE_DB_PATH:-$ROOT_DIR/data/beethoven.db}"
 echo ""
 echo "Agent diagnostics:"
