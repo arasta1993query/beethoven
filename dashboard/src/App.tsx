@@ -1,30 +1,14 @@
-import { useEffect, useRef, useState } from 'react';
-import { connectLiveSocket, getToken, setToken } from './api/client';
-import { getProjectAnalytics } from './features/analytics/api/analyticsApi';
-import type { ProjectAnalytics } from './features/analytics/components/AnalyticsPanel';
-import { listApprovals } from './features/approvals/api/approvalsApi';
-import { getTaskDetail } from './features/execution/api/executionApi';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { getToken, setToken } from './api/client';
 import { TaskDetailModal } from './features/execution/components/TaskDetailModal';
-import { getProjectExecutions } from './features/logs/api/logsApi';
-import { listNotifications } from './features/notifications/api/notificationsApi';
-import { getProjectDetail, listProjects } from './features/projects/api/projectsApi';
 import { ProjectSidebar } from './features/projects/components/ProjectSidebar';
-import {
-  DEFAULT_MODEL_OPTIONS,
-  discoverLocalRepos,
-  getAgentsHealth,
-  getAvailableModels,
-  type ModelOptions,
-} from './features/system/api/systemApi';
+import { useOrchestratorData } from './features/projects/hooks/useOrchestratorData';
 import { DashboardTabs } from './features/system/components/DashboardTabs';
-import {
-  type ActivityItem,
-  LiveActivityPanel,
-  mergeActivityItems,
-  parseAgentLine,
-} from './features/system/components/LiveActivityPanel';
+import { LiveActivityPanel } from './features/system/components/LiveActivityPanel';
 import { StatusBanners } from './features/system/components/StatusBanners';
 import { TopBar } from './features/system/components/TopBar';
+import { useDashboardRouter } from './features/system/hooks/useDashboardRouter';
+import { useLiveActivityStream } from './features/system/hooks/useLiveActivityStream';
 import {
   AnalyticsPage,
   ApprovalsPage,
@@ -37,347 +21,76 @@ import {
   RoadmapPage,
   SettingsPage,
 } from './pages';
-import {
-  type DashboardTab,
-  parseRoute,
-  syncBrowserUrl,
-  TAB_TITLES,
-} from './utils/router';
 
 export function App() {
   const [authed, setAuthed] = useState(Boolean(getToken()));
-
-  const [agentsHealth, setAgentsHealth] = useState<any>(null);
-  const [discoveredRepos, setDiscoveredRepos] = useState<any[]>([]);
-  const [modelOptions, setModelOptions] = useState<ModelOptions>(DEFAULT_MODEL_OPTIONS);
-
-  const initialRoute = useRef(parseRoute(window.location.pathname)).current;
-  const [projects, setProjects] = useState<any[]>([]);
-  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(initialRoute.projectId);
-  const [projectDetail, setProjectDetail] = useState<any>(null);
-  const [notifications, setNotifications] = useState<any[]>([]);
-  const [approvals, setApprovals] = useState<any[]>([]);
-  const [tab, setTab] = useState<DashboardTab>(initialRoute.tab);
-  const selectedProjectIdRef = useRef<string | null>(selectedProjectId);
-  const tabRef = useRef<DashboardTab>(tab);
-
-  const [analytics, setAnalytics] = useState<ProjectAnalytics | null>(null);
-  const [dbLogs, setDbLogs] = useState<{ executions: any[]; reviews: any[] }>({
-    executions: [],
-    reviews: [],
-  });
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
-  const [liveLogs, setLiveLogs] = useState<string[]>([]);
-  const [activityItems, setActivityItems] = useState<ActivityItem[]>(() => {
-    try {
-      const saved = sessionStorage.getItem('beethoven_live_activity');
-      return saved ? (JSON.parse(saved) as ActivityItem[]) : [];
-    } catch {
-      return [];
-    }
-  });
-  const [activityOpen, setActivityOpen] = useState(false);
-  const streamLineBufRef = useRef<Record<string, string>>({});
-  const taskKeyByIdRef = useRef<Record<string, string>>({});
-
-  const [busy, setBusy] = useState(false);
   const [execMilestoneTab, setExecMilestoneTab] = useState<string>('ACTIVE');
-  const [bannerError, setBannerError] = useState('');
-  const [bannerSuccess, setBannerSuccess] = useState('');
-  const [thinkingSec, setThinkingSec] = useState(0);
-  const [nowTick, setNowTick] = useState(Date.now());
+  const resetAnalyticsRef = useRef<() => void>(() => {});
 
-  useEffect(() => {
-    selectedProjectIdRef.current = selectedProjectId;
-  }, [selectedProjectId]);
-
-  useEffect(() => {
-    tabRef.current = tab;
-  }, [tab]);
-
-  function navigate(
-    nextProjectId: string | null,
-    nextTab: DashboardTab,
-    mode: 'push' | 'replace' = 'push',
-  ) {
-    if (nextProjectId !== selectedProjectIdRef.current) {
+  const router = useDashboardRouter({
+    onProjectChange: () => {
       setSelectedTaskId(null);
       setExecMilestoneTab('ACTIVE');
-      setAnalytics(null);
-      setSelectedProjectId(nextProjectId);
-      selectedProjectIdRef.current = nextProjectId;
-    }
-    setTab(nextTab);
-    tabRef.current = nextTab;
-    syncBrowserUrl(nextProjectId, nextTab, mode);
-  }
+      resetAnalyticsRef.current();
+    },
+  });
 
-  function navigateTab(nextTab: DashboardTab, mode: 'push' | 'replace' = 'push') {
-    setTab(nextTab);
-    tabRef.current = nextTab;
-    syncBrowserUrl(nextTab === 'new' ? null : selectedProjectIdRef.current, nextTab, mode);
-  }
+  const live = useLiveActivityStream();
+
+  const handleUnauthorized = useCallback(() => setAuthed(false), []);
+
+  const data = useOrchestratorData({
+    authed,
+    selectedProjectId: router.selectedProjectId,
+    onUnauthorized: handleUnauthorized,
+    onProjectsLoaded: router.reconcileProjects,
+    onLiveEvent: live.handleLiveEvent,
+  });
+
+  resetAnalyticsRef.current = data.resetProjectAnalytics;
 
   useEffect(() => {
-    const onPopState = () => {
-      const next = parseRoute(window.location.pathname);
-      if (next.projectId && next.projectId !== selectedProjectIdRef.current) {
-        setSelectedTaskId(null);
-        setExecMilestoneTab('ACTIVE');
-        setAnalytics(null);
-        setSelectedProjectId(next.projectId);
-        selectedProjectIdRef.current = next.projectId;
-      }
-      setTab(next.tab);
-      tabRef.current = next.tab;
-    };
-    window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
-  }, []);
+    live.syncTaskKeys(data.projectDetail?.tasks);
+  }, [data.projectDetail?.tasks, live.syncTaskKeys]);
 
   useEffect(() => {
     const projectName =
-      projectDetail?.project?.id === selectedProjectId
-        ? projectDetail?.project?.name
-        : projects.find((p) => p.id === selectedProjectId)?.name;
-    const tabLabel = TAB_TITLES[tab];
-    document.title =
-      tab === 'new' || !projectName
-        ? `${tabLabel} — Beethoven`
-        : `${projectName} · ${tabLabel} — Beethoven`;
-  }, [projectDetail?.project?.id, projectDetail?.project?.name, projects, selectedProjectId, tab]);
-
-  useEffect(() => {
-    const map: Record<string, string> = {};
-    for (const t of projectDetail?.tasks || []) {
-      if (t.id && t.task_key) map[t.id] = t.task_key;
-    }
-    taskKeyByIdRef.current = map;
-  }, [projectDetail?.tasks]);
-
-  useEffect(() => {
-    try {
-      sessionStorage.setItem('beethoven_live_activity', JSON.stringify(activityItems.slice(-200)));
-    } catch {
-      // ignore quota errors
-    }
-  }, [activityItems]);
-
-  useEffect(() => {
-    if (
-      !projectDetail?.project?.auto_resume_at &&
-      !projectDetail?.project?.claude_cooldown_until &&
-      !projectDetail?.project?.codex_cooldown_until
-    ) {
-      return;
-    }
-    const t = setInterval(() => setNowTick(Date.now()), 1000);
-    return () => clearInterval(t);
+      data.projectDetail?.project?.id === router.selectedProjectId
+        ? data.projectDetail?.project?.name
+        : data.projects.find((p) => p.id === router.selectedProjectId)?.name;
+    router.syncDocumentTitle(projectName);
   }, [
-    projectDetail?.project?.auto_resume_at,
-    projectDetail?.project?.claude_cooldown_until,
-    projectDetail?.project?.codex_cooldown_until,
+    data.projectDetail?.project?.id,
+    data.projectDetail?.project?.name,
+    data.projects,
+    router.selectedProjectId,
+    router.syncDocumentTitle,
   ]);
-
-  useEffect(() => {
-    if (!busy) {
-      setThinkingSec(0);
-      return;
-    }
-    const t = setInterval(() => setThinkingSec((s) => s + 1), 1000);
-    return () => clearInterval(t);
-  }, [busy]);
-
-  async function refreshAll() {
-    try {
-      const [h, p, a, n, d, m] = await Promise.all([
-        getAgentsHealth(),
-        listProjects(),
-        listApprovals(),
-        listNotifications(),
-        discoverLocalRepos(),
-        getAvailableModels(),
-      ]);
-      setAgentsHealth(h);
-      setProjects(p.projects);
-      setApprovals(a.approvals);
-      setNotifications(n.notifications);
-      setDiscoveredRepos(d.repos || []);
-      setModelOptions(m);
-
-      const currentProjectId = selectedProjectIdRef.current;
-      const currentTab = tabRef.current;
-      if (p.projects.length > 0) {
-        const hasValidSelection =
-          Boolean(currentProjectId) && p.projects.some((proj) => proj.id === currentProjectId);
-        if (!hasValidSelection) {
-          const fallbackId = p.projects[0].id as string;
-          setSelectedProjectId(fallbackId);
-          selectedProjectIdRef.current = fallbackId;
-          if (currentTab !== 'new') {
-            syncBrowserUrl(fallbackId, currentTab, 'replace');
-          }
-        } else if (currentTab !== 'new') {
-          syncBrowserUrl(currentProjectId, currentTab, 'replace');
-        }
-      } else if (currentProjectId) {
-        setSelectedProjectId(null);
-        selectedProjectIdRef.current = null;
-        if (currentTab !== 'new' && currentTab !== 'approvals' && currentTab !== 'notifications') {
-          navigate(null, 'new', 'replace');
-        }
-      }
-    } catch (err) {
-      if (err instanceof Error && err.message === 'Unauthorized') {
-        setAuthed(false);
-      }
-    }
-  }
-
-  async function refreshProject(id: string) {
-    try {
-      const detail = await getProjectDetail(id);
-      setProjectDetail(detail);
-      getProjectAnalytics(id)
-        .then((an) => setAnalytics(an))
-        .catch(() => {});
-      try {
-        const execData = await getProjectExecutions(id);
-        setDbLogs(execData);
-      } catch {
-        const tasks = (detail.tasks || []) as any[];
-        const taskDetails = await Promise.all(
-          tasks.slice(0, 20).map((t) =>
-            getTaskDetail(t.id).catch(() => ({ executions: [], reviews: [] })),
-          ),
-        );
-        const executions: any[] = [];
-        const reviews: any[] = [];
-        taskDetails.forEach((td, idx) => {
-          const t = tasks[idx];
-          for (const ex of td.executions || []) {
-            executions.push({ ...ex, task_key: t.task_key, task_title: t.title });
-          }
-          for (const rv of td.reviews || []) {
-            reviews.push({ ...rv, task_key: t.task_key, task_title: t.title });
-          }
-        });
-        executions.sort((a, b) => String(b.started_at).localeCompare(String(a.started_at)));
-        reviews.sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
-        setDbLogs({ executions, reviews });
-      }
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : String(err));
-    }
-  }
-
-  useEffect(() => {
-    if (!authed) return;
-    void refreshAll();
-    const timer = setInterval(() => {
-      void refreshAll();
-      if (selectedProjectId) void refreshProject(selectedProjectId);
-    }, 5000);
-
-    const ws = connectLiveSocket((evt) => {
-      const ts = (evt.timestamp as string) || new Date().toISOString();
-      if (evt.type === 'agent.output') {
-        const payload = evt.payload as { agentType?: 'claude' | 'codex'; chunk?: string };
-        const agent = payload.agentType || 'claude';
-        const execId = (evt.executionId as string) || 'default';
-        const execKey = `${execId}:${agent}`;
-        const combined = (streamLineBufRef.current[execKey] || '') + (payload.chunk || '');
-        const lines = combined.split('\n');
-        streamLineBufRef.current[execKey] = lines.pop() ?? '';
-
-        setLiveLogs((prev) => [...prev.slice(-150), `[${agent}] ${payload.chunk || ''}`]);
-        const taskKey = evt.taskId ? taskKeyByIdRef.current[String(evt.taskId)] : undefined;
-        const incoming: ActivityItem[] = [];
-        for (const line of lines) {
-          for (const parsedItem of parseAgentLine(agent, line, ts, execId)) {
-            incoming.push({ ...parsedItem, executionId: execId, ...(taskKey ? { taskKey } : {}) });
-          }
-        }
-        if (incoming.length > 0) {
-          setActivityItems((prev) => mergeActivityItems(prev, incoming));
-        }
-      } else {
-        setLiveLogs((prev) => [
-          ...prev.slice(-150),
-          `[${evt.type}] ${JSON.stringify(evt.payload)}`,
-        ]);
-        const p = (evt.payload || {}) as Record<string, unknown>;
-        setActivityItems((prev) => [
-          ...prev.slice(-200),
-          {
-            id: `${Date.now()}-${Math.random()}`,
-            timestamp: ts,
-            agent: (p.agentType as 'claude' | 'codex') || 'system',
-            kind: 'state',
-            title:
-              evt.type === 'task.state'
-                ? `Task ${p.fromState || ''} → ${p.toState}: ${p.reason || ''}`
-                : evt.type === 'agent.started'
-                  ? `${String(p.agentType || 'agent').toUpperCase()} started (${p.phase})`
-                  : evt.type === 'agent.finished'
-                    ? `${String(p.agentType || 'agent').toUpperCase()} finished (${p.status}, ${Math.round(Number(p.durationMs || 0) / 1000)}s)`
-                    : String(evt.type),
-          },
-        ]);
-        void refreshAll();
-        if (selectedProjectId) void refreshProject(selectedProjectId);
-      }
-    });
-
-    return () => {
-      clearInterval(timer);
-      ws?.close();
-    };
-  }, [authed, selectedProjectId]);
-
-  useEffect(() => {
-    if (authed && selectedProjectId) {
-      void refreshProject(selectedProjectId);
-    }
-  }, [authed, selectedProjectId]);
-
-  async function runAction(fn: () => Promise<void>) {
-    setBusy(true);
-    setBannerError('');
-    try {
-      await fn();
-      await refreshAll();
-      if (selectedProjectId) await refreshProject(selectedProjectId);
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
 
   if (!authed) {
     return (
       <LoginPage
         onSuccess={() => {
-          setBannerError('');
+          data.setBannerError('');
           setAuthed(true);
         }}
       />
     );
   }
 
-  const pendingApprovalsCount = approvals.filter((a) => a.status === 'pending').length;
-  const unreadNotifsCount = notifications.filter((n) => !n.read_at).length;
+  const pendingApprovalsCount = data.approvals.filter((a) => a.status === 'pending').length;
+  const unreadNotifsCount = data.notifications.filter((n) => !n.read_at).length;
 
   return (
     <div>
       <TopBar
-        agentsHealth={agentsHealth}
+        agentsHealth={data.agentsHealth}
         pendingApprovalsCount={pendingApprovalsCount}
         unreadNotifsCount={unreadNotifsCount}
-        onToggleActivity={() => setActivityOpen((v) => !v)}
-        onOpenApprovals={() => navigateTab('approvals')}
-        onOpenNotifications={() => navigateTab('notifications')}
+        onToggleActivity={() => live.setActivityOpen((v) => !v)}
+        onOpenApprovals={() => router.navigateTab('approvals')}
+        onOpenNotifications={() => router.navigateTab('notifications')}
         onSignOut={() => {
           setToken(null);
           setAuthed(false);
@@ -386,132 +99,133 @@ export function App() {
 
       <div className="layout">
         <ProjectSidebar
-          projects={projects}
-          selectedProjectId={selectedProjectId}
-          onNewProject={() => navigateTab('new')}
+          projects={data.projects}
+          selectedProjectId={router.selectedProjectId}
+          onNewProject={() => router.navigateTab('new')}
           onSelectProject={(projectId) => {
-            const nextTab = tab === 'new' ? 'execution' : tab;
-            navigate(projectId, nextTab);
+            const nextTab = router.tab === 'new' ? 'execution' : router.tab;
+            router.navigate(projectId, nextTab);
           }}
         />
 
         <main className="main">
           <StatusBanners
-            error={bannerError}
-            success={bannerSuccess}
-            onDismissError={() => setBannerError('')}
-            onDismissSuccess={() => setBannerSuccess('')}
+            error={data.bannerError}
+            success={data.bannerSuccess}
+            onDismissError={() => data.setBannerError('')}
+            onDismissSuccess={() => data.setBannerSuccess('')}
           />
 
           <DashboardTabs
-            tab={tab}
-            hasProject={Boolean(projectDetail)}
-            milestonesCount={projectDetail?.milestones?.length ?? 0}
-            executionsCount={dbLogs.executions.length}
+            tab={router.tab}
+            hasProject={Boolean(data.projectDetail)}
+            milestonesCount={data.projectDetail?.milestones?.length ?? 0}
+            executionsCount={data.dbLogs.executions.length}
             pendingApprovalsCount={pendingApprovalsCount}
             unreadNotifsCount={unreadNotifsCount}
-            onSelectTab={(nextTab) => navigateTab(nextTab)}
+            onSelectTab={(nextTab) => router.navigateTab(nextTab)}
           />
 
-          {tab === 'new' && (
+          {router.tab === 'new' && (
             <NewProjectPage
-              discoveredRepos={discoveredRepos}
-              modelOptions={modelOptions}
-              busy={busy}
-              runAction={runAction}
-              onCreated={(projectId) => navigate(projectId, 'refinement')}
+              discoveredRepos={data.discoveredRepos}
+              modelOptions={data.modelOptions}
+              busy={data.busy}
+              runAction={data.runAction}
+              onCreated={(projectId) => router.navigate(projectId, 'refinement')}
             />
           )}
 
-          {tab === 'roadmap' && projectDetail && (
+          {router.tab === 'roadmap' && data.projectDetail && (
             <RoadmapPage
-              projectDetail={projectDetail}
-              busy={busy}
-              thinkingSec={thinkingSec}
-              nowTick={nowTick}
-              runAction={runAction}
-              setBannerSuccess={setBannerSuccess}
-              onGoToExecution={() => navigateTab('execution')}
+              projectDetail={data.projectDetail}
+              busy={data.busy}
+              thinkingSec={data.thinkingSec}
+              nowTick={data.nowTick}
+              runAction={data.runAction}
+              setBannerSuccess={data.setBannerSuccess}
+              onGoToExecution={() => router.navigateTab('execution')}
             />
           )}
 
-          {tab === 'execution' && projectDetail && (
+          {router.tab === 'execution' && data.projectDetail && (
             <ExecutionPage
-              projectDetail={projectDetail}
-              busy={busy}
-              nowTick={nowTick}
+              projectDetail={data.projectDetail}
+              busy={data.busy}
+              nowTick={data.nowTick}
               execMilestoneTab={execMilestoneTab}
               setExecMilestoneTab={setExecMilestoneTab}
-              liveLogs={liveLogs}
-              onClearLiveLogs={() => setLiveLogs([])}
+              liveLogs={live.liveLogs}
+              onClearLiveLogs={live.clearLiveLogs}
               onSelectTask={(taskId) => setSelectedTaskId(taskId)}
-              runAction={runAction}
+              runAction={data.runAction}
             />
           )}
 
-          {tab === 'analytics' && projectDetail && (
+          {router.tab === 'analytics' && data.projectDetail && (
             <AnalyticsPage
-              projectName={projectDetail.project.name}
-              analytics={analytics}
+              projectName={data.projectDetail.project.name}
+              analytics={data.analytics}
               onRefresh={() => {
-                if (selectedProjectId) void refreshProject(selectedProjectId);
+                if (router.selectedProjectId) void data.refreshProject(router.selectedProjectId);
               }}
             />
           )}
 
-          {tab === 'logs' && projectDetail && (
+          {router.tab === 'logs' && data.projectDetail && (
             <LogsPage
-              key={selectedProjectId || 'none'}
-              projectName={projectDetail.project.name}
-              dbLogs={dbLogs}
+              key={router.selectedProjectId || 'none'}
+              projectName={data.projectDetail.project.name}
+              dbLogs={data.dbLogs}
             />
           )}
 
-          {tab === 'refinement' && projectDetail && (
+          {router.tab === 'refinement' && data.projectDetail && (
             <RefinementPage
-              key={selectedProjectId || 'none'}
-              projectDetail={projectDetail}
-              busy={busy}
-              thinkingSec={thinkingSec}
-              runAction={runAction}
+              key={router.selectedProjectId || 'none'}
+              projectDetail={data.projectDetail}
+              busy={data.busy}
+              thinkingSec={data.thinkingSec}
+              runAction={data.runAction}
               onRoadmapSynced={() => {
-                if (selectedProjectId) void refreshProject(selectedProjectId);
-                navigateTab('roadmap');
+                if (router.selectedProjectId) void data.refreshProject(router.selectedProjectId);
+                router.navigateTab('roadmap');
               }}
-              onPlanGenerated={() => navigateTab('execution')}
+              onPlanGenerated={() => router.navigateTab('execution')}
             />
           )}
 
-          {tab === 'settings' && projectDetail && (
+          {router.tab === 'settings' && data.projectDetail && (
             <SettingsPage
-              project={projectDetail.project}
-              modelOptions={modelOptions}
-              busy={busy}
-              runAction={runAction}
-              setBannerSuccess={setBannerSuccess}
+              project={data.projectDetail.project}
+              modelOptions={data.modelOptions}
+              busy={data.busy}
+              runAction={data.runAction}
+              setBannerSuccess={data.setBannerSuccess}
             />
           )}
 
-          {tab === 'approvals' && (
-            <ApprovalsPage approvals={approvals} busy={busy} runAction={runAction} />
+          {router.tab === 'approvals' && (
+            <ApprovalsPage
+              approvals={data.approvals}
+              busy={data.busy}
+              runAction={data.runAction}
+            />
           )}
 
-          {tab === 'notifications' && (
-            <NotificationsPage notifications={notifications} runAction={runAction} />
+          {router.tab === 'notifications' && (
+            <NotificationsPage notifications={data.notifications} runAction={data.runAction} />
           )}
         </main>
       </div>
 
       <LiveActivityPanel
-        open={activityOpen}
-        onClose={() => setActivityOpen(false)}
-        items={activityItems}
-        taskKeyById={taskKeyByIdRef.current}
-        activeProcesses={agentsHealth?.activeProcesses || []}
-        onClear={() => {
-          setActivityItems([]);
-          sessionStorage.removeItem('beethoven_live_activity');
-        }}
+        open={live.activityOpen}
+        onClose={() => live.setActivityOpen(false)}
+        items={live.activityItems}
+        taskKeyById={live.taskKeyById}
+        activeProcesses={data.agentsHealth?.activeProcesses || []}
+        onClear={live.clearActivity}
       />
 
       {selectedTaskId && (
@@ -519,7 +233,7 @@ export function App() {
           taskId={selectedTaskId}
           onClose={() => setSelectedTaskId(null)}
           onUpdated={() => {
-            if (selectedProjectId) void refreshProject(selectedProjectId);
+            if (router.selectedProjectId) void data.refreshProject(router.selectedProjectId);
           }}
         />
       )}

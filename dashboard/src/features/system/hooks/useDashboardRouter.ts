@@ -1,0 +1,117 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  type DashboardTab,
+  parseRoute,
+  syncBrowserUrl,
+  TAB_TITLES,
+} from '../../../utils/router';
+
+export interface UseDashboardRouterOptions {
+  onProjectChange?: () => void;
+}
+
+export function useDashboardRouter(options?: UseDashboardRouterOptions) {
+  const onProjectChangeRef = useRef(options?.onProjectChange);
+  onProjectChangeRef.current = options?.onProjectChange;
+
+  const initialRoute = useRef(parseRoute(window.location.pathname)).current;
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(initialRoute.projectId);
+  const [tab, setTab] = useState<DashboardTab>(initialRoute.tab);
+  const selectedProjectIdRef = useRef<string | null>(selectedProjectId);
+  const tabRef = useRef<DashboardTab>(tab);
+
+  useEffect(() => {
+    selectedProjectIdRef.current = selectedProjectId;
+  }, [selectedProjectId]);
+
+  useEffect(() => {
+    tabRef.current = tab;
+  }, [tab]);
+
+  const navigate = useCallback(
+    (nextProjectId: string | null, nextTab: DashboardTab, mode: 'push' | 'replace' = 'push') => {
+      if (nextProjectId !== selectedProjectIdRef.current) {
+        onProjectChangeRef.current?.();
+        setSelectedProjectId(nextProjectId);
+        selectedProjectIdRef.current = nextProjectId;
+      }
+      setTab(nextTab);
+      tabRef.current = nextTab;
+      syncBrowserUrl(nextProjectId, nextTab, mode);
+    },
+    [],
+  );
+
+  const navigateTab = useCallback(
+    (nextTab: DashboardTab, mode: 'push' | 'replace' = 'push') => {
+      setTab(nextTab);
+      tabRef.current = nextTab;
+      syncBrowserUrl(nextTab === 'new' ? null : selectedProjectIdRef.current, nextTab, mode);
+    },
+    [],
+  );
+
+  const reconcileProjects = useCallback(
+    (projects: Array<{ id: string }>) => {
+      const currentProjectId = selectedProjectIdRef.current;
+      const currentTab = tabRef.current;
+
+      if (projects.length > 0) {
+        const hasValidSelection =
+          Boolean(currentProjectId) && projects.some((proj) => proj.id === currentProjectId);
+        if (!hasValidSelection) {
+          const fallbackId = projects[0].id;
+          setSelectedProjectId(fallbackId);
+          selectedProjectIdRef.current = fallbackId;
+          if (currentTab !== 'new') {
+            syncBrowserUrl(fallbackId, currentTab, 'replace');
+          }
+        } else if (currentTab !== 'new') {
+          syncBrowserUrl(currentProjectId, currentTab, 'replace');
+        }
+      } else if (currentProjectId) {
+        setSelectedProjectId(null);
+        selectedProjectIdRef.current = null;
+        if (currentTab !== 'new' && currentTab !== 'approvals' && currentTab !== 'notifications') {
+          navigate(null, 'new', 'replace');
+        }
+      }
+    },
+    [navigate],
+  );
+
+  useEffect(() => {
+    const onPopState = () => {
+      const next = parseRoute(window.location.pathname);
+      if (next.projectId && next.projectId !== selectedProjectIdRef.current) {
+        onProjectChangeRef.current?.();
+        setSelectedProjectId(next.projectId);
+        selectedProjectIdRef.current = next.projectId;
+      }
+      setTab(next.tab);
+      tabRef.current = next.tab;
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const syncDocumentTitle = useCallback(
+    (projectName?: string) => {
+      const tabLabel = TAB_TITLES[tab];
+      document.title =
+        tab === 'new' || !projectName
+          ? `${tabLabel} — Beethoven`
+          : `${projectName} · ${tabLabel} — Beethoven`;
+    },
+    [tab],
+  );
+
+  return {
+    selectedProjectId,
+    tab,
+    navigate,
+    navigateTab,
+    reconcileProjects,
+    syncDocumentTitle,
+  };
+}
