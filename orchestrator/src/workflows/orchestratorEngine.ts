@@ -1896,6 +1896,11 @@ export class OrchestratorEngine {
                 model: project.codex_model,
               });
 
+              if (conflictFixRes.status === 'rate_limited' || conflictFixRes.status === 'auth_expired') {
+                await gitService.abortMergeIfInProgress(worktreePath);
+                await this.handleTaskAgentFailure(projectId, taskId, 'COMMITTING', 'codex', conflictFixRes);
+                return null;
+              }
               if (conflictFixRes.status === 'succeeded') {
                 const verifyCmds =
                   task.verification_commands.length > 0
@@ -2035,6 +2040,16 @@ export class OrchestratorEngine {
                   ].join('\n'),
                   model: project.codex_model,
                 });
+                if (pmFixRes.status === 'rate_limited' || pmFixRes.status === 'auth_expired') {
+                  await this.handleTaskAgentFailure(
+                    projectId,
+                    taskId,
+                    'UPDATING_DOCUMENTATION',
+                    'codex',
+                    pmFixRes,
+                  );
+                  return null;
+                }
                 if (pmFixRes.status !== 'succeeded') break;
 
                 postMergeVerif = await runVerificationCommands({
