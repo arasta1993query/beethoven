@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 export interface ActivityItem {
   id: string;
   itemKey?: string; // Stable ID from Codex item.id or Claude tool_use id for in-place updates
+  taskKey?: string;
   timestamp: string;
   agent: 'claude' | 'codex' | 'system';
   kind: 'thinking' | 'tool' | 'command' | 'file' | 'message' | 'state' | 'error';
@@ -312,6 +313,7 @@ interface LiveActivityPanelProps {
   open: boolean;
   onClose: () => void;
   items: ActivityItem[];
+  taskKeyById?: Record<string, string>;
   activeProcesses: Array<{
     executionId: string;
     taskId?: string;
@@ -336,6 +338,7 @@ export function LiveActivityPanel({
   open,
   onClose,
   items,
+  taskKeyById = {},
   activeProcesses,
   onClear,
 }: LiveActivityPanelProps) {
@@ -415,11 +418,12 @@ export function LiveActivityPanel({
         <div style={{ padding: '10px 14px', background: '#151226', borderBottom: '1px solid #30363d' }}>
           {activeProcesses.map((proc) => {
             const elapsed = Math.max(0, Math.floor((now - proc.startedAt) / 1000));
+            const procTaskKey = proc.taskId ? taskKeyById[proc.taskId] : undefined;
             return (
               <div key={proc.executionId} className="row" style={{ justifyContent: 'space-between', fontSize: 12 }}>
                 <div>
                   <span className="spinner" />
-                  <strong>Active Agent Process</strong>{' '}
+                  <strong>{procTaskKey ? `[${procTaskKey}] Active Agent` : 'Active Agent Process'}</strong>{' '}
                   <span className="muted">PID {proc.pid}</span>
                 </div>
                 <span className="badge purple">{elapsed}s</span>
@@ -494,6 +498,19 @@ export function LiveActivityPanel({
                   >
                     {item.agent}
                   </span>
+                  {item.taskKey && (
+                    <span
+                      className="badge"
+                      style={{
+                        marginRight: 6,
+                        background: '#21262d',
+                        color: '#c9d1d9',
+                        fontSize: 10,
+                      }}
+                    >
+                      {item.taskKey}
+                    </span>
+                  )}
                   <strong>{item.title}</strong>
                 </div>
                 <span className="muted" style={{ fontSize: 11, flexShrink: 0, marginLeft: 8 }}>

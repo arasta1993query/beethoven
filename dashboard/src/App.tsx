@@ -62,6 +62,15 @@ export function App() {
   });
   const [activityOpen, setActivityOpen] = useState(false);
   const streamLineBufRef = useRef<Record<string, string>>({});
+  const taskKeyByIdRef = useRef<Record<string, string>>({});
+
+  useEffect(() => {
+    const map: Record<string, string> = {};
+    for (const t of projectDetail?.tasks || []) {
+      if (t.id && t.task_key) map[t.id] = t.task_key;
+    }
+    taskKeyByIdRef.current = map;
+  }, [projectDetail?.tasks]);
 
   useEffect(() => {
     try {
@@ -237,9 +246,12 @@ export function App() {
         streamLineBufRef.current[execKey] = lines.pop() ?? '';
 
         setLiveLogs((prev) => [...prev.slice(-150), `[${agent}] ${payload.chunk || ''}`]);
+        const taskKey = evt.taskId ? taskKeyByIdRef.current[String(evt.taskId)] : undefined;
         const incoming: ActivityItem[] = [];
         for (const line of lines) {
-          incoming.push(...parseAgentLine(agent, line, ts, execId));
+          for (const parsedItem of parseAgentLine(agent, line, ts, execId)) {
+            incoming.push(taskKey ? { ...parsedItem, taskKey } : parsedItem);
+          }
         }
         if (incoming.length > 0) {
           setActivityItems((prev) => mergeActivityItems(prev, incoming));
@@ -2033,6 +2045,7 @@ export function App() {
         open={activityOpen}
         onClose={() => setActivityOpen(false)}
         items={activityItems}
+        taskKeyById={taskKeyByIdRef.current}
         activeProcesses={agentsHealth?.activeProcesses || []}
         onClear={() => {
           setActivityItems([]);
