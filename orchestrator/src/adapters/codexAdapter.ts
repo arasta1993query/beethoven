@@ -39,9 +39,10 @@ function detectWritableSdkCacheDirs(): string[] {
     path.join(home, 'go', 'pkg'),
   ]);
 
-  // Dynamically locate Flutter SDK's bin/cache from PATH or FLUTTER_ROOT
+  // Dynamically locate Flutter SDK's bin/cache and flutter_tools/gradle from PATH or FLUTTER_ROOT
   if (process.env.FLUTTER_ROOT) {
     candidates.add(path.join(process.env.FLUTTER_ROOT, 'bin', 'cache'));
+    candidates.add(path.join(process.env.FLUTTER_ROOT, 'packages', 'flutter_tools', 'gradle'));
   }
   const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
   for (const dir of pathDirs) {
@@ -49,8 +50,9 @@ function detectWritableSdkCacheDirs(): string[] {
     try {
       if (fsSync.existsSync(flutterBin)) {
         const realBin = fsSync.realpathSync(flutterBin);
-        const cacheDir = path.join(path.dirname(realBin), 'cache');
-        candidates.add(cacheDir);
+        const flutterRoot = path.dirname(path.dirname(realBin));
+        candidates.add(path.join(flutterRoot, 'bin', 'cache'));
+        candidates.add(path.join(flutterRoot, 'packages', 'flutter_tools', 'gradle'));
       }
     } catch {
       // ignore

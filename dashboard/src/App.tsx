@@ -315,6 +315,7 @@ export function App() {
         body: JSON.stringify({ username, password }),
       });
       setToken(res.token);
+      setBannerError('');
       setAuthed(true);
     } catch (err) {
       setLoginError(err instanceof Error ? err.message : 'Login failed');
@@ -431,13 +432,49 @@ export function App() {
 
         <main className="main">
           {bannerError && (
-            <div className="card" style={{ borderColor: '#f85149' }}>
-              <strong>Error:</strong> {bannerError}
+            <div
+              className="card"
+              style={{
+                borderColor: '#f85149',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 12,
+              }}
+            >
+              <div>
+                <strong>Error:</strong> {bannerError}
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss error"
+                onClick={() => setBannerError('')}
+                style={{ padding: '2px 8px', fontSize: 13 }}
+              >
+                ×
+              </button>
             </div>
           )}
           {bannerSuccess && (
-            <div className="card" style={{ borderColor: '#3fb950' }}>
-              {bannerSuccess}
+            <div
+              className="card"
+              style={{
+                borderColor: '#3fb950',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 12,
+              }}
+            >
+              <div>{bannerSuccess}</div>
+              <button
+                type="button"
+                aria-label="Dismiss notice"
+                onClick={() => setBannerSuccess('')}
+                style={{ padding: '2px 8px', fontSize: 13 }}
+              >
+                ×
+              </button>
             </div>
           )}
 
