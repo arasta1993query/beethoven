@@ -1285,6 +1285,7 @@ export function App() {
                               <th>ID</th>
                               <th>Title</th>
                               <th>Status</th>
+                              <th>Model / Effort</th>
                               <th>Deps</th>
                               <th>Reviews</th>
                               <th>Worktree / Branch</th>
@@ -1292,35 +1293,41 @@ export function App() {
                             </tr>
                           </thead>
                           <tbody>
-                            {filteredTasks.map((t: any) => (
-                              <tr
-                                key={t.id}
-                                style={{ cursor: 'pointer' }}
-                                onClick={() => setSelectedTaskId(t.id)}
-                              >
-                                <td><strong>{t.task_key}</strong></td>
-                                <td>
-                                  <div>{t.title}</div>
-                                  {(t.codex_effort || t.review_model || t.review_effort) && (
-                                    <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
-                                      codex: <code>{t.codex_effort || 'default'}</code> · review:{' '}
-                                      <code>
-                                        {t.review_model || 'default'}/{t.review_effort || 'default'}
-                                      </code>
+                            {filteredTasks.map((t: any) => {
+                              const cModel = t.codex_model || projectDetail.project.codex_model || 'codex';
+                              const cEffort = t.codex_effort || projectDetail.project.codex_effort || 'medium';
+                              const rModel = t.review_model || projectDetail.project.claude_model || 'claude';
+                              const rEffort = t.review_effort || projectDetail.project.claude_effort || 'medium';
+                              return (
+                                <tr
+                                  key={t.id}
+                                  style={{ cursor: 'pointer' }}
+                                  onClick={() => setSelectedTaskId(t.id)}
+                                >
+                                  <td><strong>{t.task_key}</strong></td>
+                                  <td>{t.title}</td>
+                                  <td>
+                                    <span className={statusBadgeClass(t.status)}>
+                                      {t.awaiting_claude_cooldown ? 'WAITING REVIEW' : t.status}
+                                    </span>
+                                  </td>
+                                  <td style={{ whiteSpace: 'nowrap' }}>
+                                    <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                                      <span className="badge info" style={{ fontSize: 10 }}>
+                                        {cModel} ({cEffort})
+                                      </span>
+                                      <span className="badge purple" style={{ fontSize: 10 }}>
+                                        {rModel} ({rEffort})
+                                      </span>
                                     </div>
-                                  )}
-                                </td>
-                                <td>
-                                  <span className={statusBadgeClass(t.status)}>
-                                    {t.awaiting_claude_cooldown ? 'WAITING REVIEW' : t.status}
-                                  </span>
-                                </td>
-                                <td className="muted">{(t.dependencies || []).join(', ') || '—'}</td>
-                                <td>{t.review_attempts}/{t.max_review_attempts || projectDetail.project.max_review_attempts}</td>
-                                <td className="muted">{t.branch_name || '—'}</td>
-                                <td className="muted">{t.commit_hash ? t.commit_hash.slice(0, 8) : '—'}</td>
-                              </tr>
-                            ))}
+                                  </td>
+                                  <td className="muted">{(t.dependencies || []).join(', ') || '—'}</td>
+                                  <td>{t.review_attempts}/{t.max_review_attempts || projectDetail.project.max_review_attempts}</td>
+                                  <td className="muted">{t.branch_name || '—'}</td>
+                                  <td className="muted">{t.commit_hash ? t.commit_hash.slice(0, 8) : '—'}</td>
+                                </tr>
+                              );
+                            })}
                           </tbody>
                         </table>
                       )}
