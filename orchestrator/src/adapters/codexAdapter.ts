@@ -86,7 +86,10 @@ interface CodexQuotaCheck {
  * to read the authoritative `rate_limits` telemetry (which `codex exec --json` does not emit to stdout).
  * Blocks Codex immediately when the 5-hour (or 7-day) included quota hits 100% so paid credits are never consumed.
  */
-async function checkCodexIncludedQuota(threadId?: string): Promise<CodexQuotaCheck> {
+async function checkCodexIncludedQuota(
+  threadId?: string,
+  minEventTimestampMs = 0,
+): Promise<CodexQuotaCheck> {
   try {
     const sessionsRoot = path.join(os.homedir(), '.codex', 'sessions');
     const now = new Date();
@@ -145,6 +148,13 @@ async function checkCodexIncludedQuota(threadId?: string): Promise<CodexQuotaChe
         if (!line.includes('rate_limits')) continue;
         try {
           const obj = JSON.parse(line) as any;
+          if (minEventTimestampMs > 0 && typeof obj?.timestamp === 'string') {
+            const evtMs = Date.parse(obj.timestamp);
+            if (Number.isFinite(evtMs) && evtMs < minEventTimestampMs) {
+              // Ignore stale rate_limits from before the current run (e.g. user manually reset quota!)
+              continue;
+            }
+          }
           const rl = obj?.payload?.rate_limits;
           if (!rl) continue;
           const primary = rl.primary;
@@ -267,25 +277,6 @@ export class CodexCliAdapter implements ICodexAdapter {
   async run(options: AgentRunOptions): Promise<AgentExecutionResult> {
     const startedAt = Date.now();
     const timeoutMs = options.timeoutMs ?? config.agentTimeoutMs;
-
-    // Pre-flight check: do NOT spawn Codex if the 5-hour (or 7-day) included quota is already at 100%
-    // (otherwise Codex CLI would silently fall back to paid credit balance).
-    if (!config.useOpenAiApiKey) {
-      const preQuota = await checkCodexIncludedQuota(options.resumeSessionId);
-      if (preQuota.exhausted) {
-        return {
-          status: 'rate_limited',
-          exitCode: 0,
-          sessionId: options.resumeSessionId,
-          textOutput: '',
-          rawStdout: '',
-          rawStderr: '',
-          durationMs: Date.now() - startedAt,
-          errorMessage: `Codex 5-hour included quota exhausted (100%) — blocked before launch to protect credit balance${preQuota.creditBalance ? ` ($${preQuota.creditBalance})` : ''}.${preQuota.resetsAt ? ` "resetsAt": ${preQuota.resetsAt}` : ''}`,
-        };
-      }
-    }
-
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'beethoven-codex-'));
     const lastMessageFile = path.join(tmpDir, 'last-message.txt');
     const schemaFile = path.join(tmpDir, 'schema.json');
@@ -375,7 +366,7 @@ export class CodexCliAdapter implements ICodexAdapter {
       const quotaWatchdog = !config.useOpenAiApiKey
         ? setInterval(() => {
             if (settled || overageBlocked) return;
-            checkCodexIncludedQuota(detectedSessionId)
+            checkCodexIncludedQuota(detectedSessionId, startedAt)
               .then((q) => {
                 if (q.exhausted && !settled && !overageBlocked) {
                   overageBlocked = true;
