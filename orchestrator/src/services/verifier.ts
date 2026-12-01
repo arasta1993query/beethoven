@@ -25,6 +25,7 @@ export async function runVerificationCommands(params: {
   commands: string[];
   allowedPrefixes: string[];
   timeoutMs?: number;
+  tmpDir?: string;
 }): Promise<VerificationSummary> {
   const timeoutMs = params.timeoutMs ?? config.verificationTimeoutMs;
   const results: CommandVerificationResult[] = [];
@@ -64,7 +65,7 @@ export async function runVerificationCommands(params: {
         errorMsg = `Resolved subdirectory escapes worktree: ${step.subdir}`;
         break;
       }
-      const stepRes = await executeSafeCommand(step.command, effectiveCwd, timeoutMs);
+      const stepRes = await executeSafeCommand(step.command, effectiveCwd, timeoutMs, params.tmpDir);
       totalDurationMs += stepRes.durationMs;
       if (stepRes.stdout) combinedStdout += (combinedStdout ? '\n' : '') + stepRes.stdout;
       if (stepRes.stderr) combinedStderr += (combinedStderr ? '\n' : '') + stepRes.stderr;
@@ -97,6 +98,7 @@ function executeSafeCommand(
   command: string,
   cwd: string,
   timeoutMs: number,
+  customTmpDir?: string,
 ): Promise<CommandVerificationResult> {
   const startedAt = Date.now();
   // Split command safely without shell metacharacters (already validated by policy)
@@ -109,11 +111,19 @@ function executeSafeCommand(
     let stderr = '';
     let timedOut = false;
 
-    const tmpDir = ensureBeethovenTmpDirSync();
+    const tmpDir = customTmpDir || ensureBeethovenTmpDirSync();
     const child = spawn(bin, args, {
       cwd,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, CI: 'true', TMPDIR: tmpDir, TEMP: tmpDir, TMP: tmpDir },
+      env: {
+        ...process.env,
+        CI: 'true',
+        FLUTTER_SUPPRESS_ANALYTICS: 'true',
+        DART_SUPPRESS_ANALYTICS: 'true',
+        TMPDIR: tmpDir,
+        TEMP: tmpDir,
+        TMP: tmpDir,
+      },
     });
 
     const timer = setTimeout(() => {

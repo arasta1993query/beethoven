@@ -45,7 +45,12 @@ import {
 } from '../services/security.js';
 import { parseQuotaResetAt } from '../services/quotaResetParser.js';
 import { extractCoveredTestScenarios } from '../services/testCoverageExtractor.js';
-import { cleanupStaleTempDirs } from '../services/tmpManager.js';
+import {
+  cleanupOrphanWorktreeProcesses,
+  cleanupStaleTempDirs,
+  cleanupTaskTmpDir,
+  getTaskTmpDirSync,
+} from '../services/tmpManager.js';
 import { runVerificationCommands } from '../services/verifier.js';
 import { detectDependencyCycle, fileScopesOverlap, selectEligibleTasks } from './scheduler.js';
 
@@ -1386,10 +1391,14 @@ export class OrchestratorEngine {
 
   async executeTaskLifecycle(projectId: string, taskId: string): Promise<void> {
     const heartbeat = this.startLeaseHeartbeat(taskId);
+    let taskKeyForCleanup: string | null = null;
+    let worktreePathForCleanup: string | null = null;
     try {
       const project = await this.getProject(projectId);
       let task = await this.getTask(taskId);
       if (!project || !task) return;
+      taskKeyForCleanup = task.task_key;
+      const taskTmpDir = getTaskTmpDirSync(task.task_key);
 
       // Human approval gate before starting sensitive tasks (skipped when Full Autonomous / auto_approve_task_gates is enabled)
       if (task.requires_human_approval && !project.auto_approve_task_gates) {
@@ -1424,6 +1433,7 @@ export class OrchestratorEngine {
         devBranch: project.dev_branch,
         branchPrefix: gitPolicy.featureBranchPrefix,
       });
+      worktreePathForCleanup = worktreePath;
 
       await query(
         `UPDATE tasks SET worktree_path = $1, branch_name = $2, started_at = COALESCE(started_at, NOW()), updated_at = NOW() WHERE id = $3`,
@@ -1513,6 +1523,7 @@ export class OrchestratorEngine {
             prompt: implPrompt,
             model: taskCodexModel,
             effort: taskCodexEffort,
+            tmpDir: taskTmpDir,
             resumeExternalSessionId: codexExternalId,
           });
 
@@ -1574,6 +1585,7 @@ export class OrchestratorEngine {
             workingDir: worktreePath,
             commands,
             allowedPrefixes: project.allowed_command_prefixes,
+            tmpDir: taskTmpDir,
           });
           await query(
             `UPDATE tasks SET last_verification_results = $1::jsonb, updated_at = NOW() WHERE id = $2`,
@@ -1728,6 +1740,7 @@ export class OrchestratorEngine {
               prompt: fixPrompt,
               model: task.codex_model || project.codex_model,
               effort: task.codex_effort || project.codex_effort || 'medium',
+              tmpDir: taskTmpDir,
               resumeExternalSessionId: codexExternalId,
             });
 
@@ -2188,6 +2201,18 @@ export class OrchestratorEngine {
     } finally {
       clearInterval(heartbeat);
       await this.releaseTaskLease(taskId).catch(() => {});
+      if (worktreePathForCleanup) {
+        const killed = await cleanupOrphanWorktreeProcesses(worktreePathForCleanup).catch(() => 0);
+        if (killed > 0) {
+          logger.info(
+            { projectId, taskId, worktreePath: worktreePathForCleanup, killed },
+            'Cleaned up orphaned child processes after task completion',
+          );
+        }
+      }
+      if (taskKeyForCleanup) {
+        await cleanupTaskTmpDir(taskKeyForCleanup).catch(() => {});
+      }
       await cleanupStaleTempDirs().catch(() => {});
     }
   }
@@ -2591,6 +2616,7 @@ export class OrchestratorEngine {
     jsonSchema?: Record<string, unknown>;
     readOnly?: boolean;
     allowedTools?: string[];
+    tmpDir?: string;
   }): Promise<AgentExecutionResult> {
     const out = await this.runTrackedAgentWithId(params);
     return out.result;
@@ -2612,6 +2638,7 @@ export class OrchestratorEngine {
     jsonSchema?: Record<string, unknown>;
     readOnly?: boolean;
     allowedTools?: string[];
+    tmpDir?: string;
   }): Promise<{ executionId: string; result: AgentExecutionResult }> {
     // Automatically resolve project effort level if caller didn't pass one explicitly
     let resolvedEffort = params.effort ?? null;
@@ -2665,6 +2692,7 @@ export class OrchestratorEngine {
         systemPrompt: params.systemPrompt,
         readOnly: params.readOnly,
         allowedTools: params.allowedTools,
+        tmpDir: params.tmpDir,
         executionId,
         onSpawn: (pid, child) => {
           processRegistry.register({

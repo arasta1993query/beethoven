@@ -23,6 +23,7 @@ export interface AgentRunOptions {
   systemPrompt?: string;
   allowedTools?: string[];
   readOnly?: boolean;
+  tmpDir?: string;
   timeoutMs?: number;
   executionId?: string;
   onStdout?: (chunk: string) => void;

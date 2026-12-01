@@ -155,6 +155,7 @@ export function buildCodexImplementationPrompt(params: {
     'Important:',
     '- Do NOT run git push or switch branches; the orchestrator handles commits, merges, and pushes.',
     '- SDK caches (Flutter/Dart pub-cache, NuGet, npm, Gradle) and TMPDIR are directly writable — NEVER copy SDKs into /tmp or create temporary SDK clones.',
+    '- Run flutter/dart commands sequentially (e.g. `flutter analyze && flutter test`), NEVER concurrently in parallel (`&` or `Promise.all`), to avoid engine.stamp lock races.',
     '- Write or update focused tests to cover your changes.',
     '- Summarize what you changed and the verification results.',
   ]

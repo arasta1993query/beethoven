@@ -213,8 +213,8 @@ export class CodexCliAdapter implements ICodexAdapter {
     this.binaryPath = binaryPath || config.codexCliPath;
   }
 
-  private buildEnv(): NodeJS.ProcessEnv {
-    const tmpDir = ensureBeethovenTmpDirSync();
+  private buildEnv(customTmpDir?: string): NodeJS.ProcessEnv {
+    const tmpDir = customTmpDir || ensureBeethovenTmpDirSync();
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       CI: 'true',
@@ -285,7 +285,14 @@ export class CodexCliAdapter implements ICodexAdapter {
 
     const args: string[] = ['exec'];
     const model = options.model || config.defaultCodexModel;
-    const writableCacheDirs = options.readOnly ? [] : detectWritableSdkCacheDirs();
+    const writableCacheDirs = options.readOnly
+      ? []
+      : Array.from(
+          new Set([
+            ...detectWritableSdkCacheDirs(),
+            ...(options.tmpDir ? [options.tmpDir] : []),
+          ]),
+        );
 
     if (options.resumeSessionId) {
       args.push('resume', '--json', '-o', lastMessageFile);
@@ -352,7 +359,7 @@ export class CodexCliAdapter implements ICodexAdapter {
 
       const child = spawn(this.binaryPath, args, {
         cwd: options.workingDir,
-        env: this.buildEnv(),
+        env: this.buildEnv(options.tmpDir),
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       child.stdin.on('error', () => {
