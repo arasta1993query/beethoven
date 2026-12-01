@@ -6,7 +6,7 @@ import {
   sendCouncilFollowup,
   startCouncilSession,
   syncCouncilToRoadmap,
-} from '../features/refinement/api/refinementApi';
+} from '../api/refinementApi';
 
 interface CouncilRole {
   key: string;

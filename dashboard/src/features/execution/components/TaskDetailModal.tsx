@@ -6,7 +6,7 @@ import {
   sendSessionMessage,
   skipTask,
   updateTaskPrompt,
-} from '../features/execution/api/executionApi';
+} from '../api/executionApi';
 
 interface TaskDetailProps {
   taskId: string;

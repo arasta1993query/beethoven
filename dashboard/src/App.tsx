@@ -1,19 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { connectLiveSocket, getToken, setToken } from './api/client';
-import type { ProjectAnalytics } from './components/AnalyticsPanel';
-import {
-  type ActivityItem,
-  LiveActivityPanel,
-  mergeActivityItems,
-  parseAgentLine,
-} from './components/LiveActivityPanel';
-import { TaskDetailModal } from './components/TaskDetailModal';
 import { getProjectAnalytics } from './features/analytics/api/analyticsApi';
+import type { ProjectAnalytics } from './features/analytics/components/AnalyticsPanel';
 import { listApprovals } from './features/approvals/api/approvalsApi';
 import { getTaskDetail } from './features/execution/api/executionApi';
+import { TaskDetailModal } from './features/execution/components/TaskDetailModal';
 import { getProjectExecutions } from './features/logs/api/logsApi';
 import { listNotifications } from './features/notifications/api/notificationsApi';
 import { getProjectDetail, listProjects } from './features/projects/api/projectsApi';
+import { ProjectSidebar } from './features/projects/components/ProjectSidebar';
 import {
   DEFAULT_MODEL_OPTIONS,
   discoverLocalRepos,
@@ -21,6 +16,15 @@ import {
   getAvailableModels,
   type ModelOptions,
 } from './features/system/api/systemApi';
+import { DashboardTabs } from './features/system/components/DashboardTabs';
+import {
+  type ActivityItem,
+  LiveActivityPanel,
+  mergeActivityItems,
+  parseAgentLine,
+} from './features/system/components/LiveActivityPanel';
+import { StatusBanners } from './features/system/components/StatusBanners';
+import { TopBar } from './features/system/components/TopBar';
 import {
   AnalyticsPage,
   ApprovalsPage,
@@ -39,7 +43,6 @@ import {
   syncBrowserUrl,
   TAB_TITLES,
 } from './utils/router';
-import { statusBadgeClass } from './utils/statusBadge';
 
 export function App() {
   const [authed, setAuthed] = useState(Boolean(getToken()));
@@ -368,171 +371,47 @@ export function App() {
 
   return (
     <div>
-      <header className="topbar">
-        <div className="row">
-          <h1>Beethoven</h1>
-          <span className="muted">Claude Code + Codex Orchestrator</span>
-        </div>
-        <div className="badges">
-          <span className={agentsHealth?.claude?.authenticated ? 'badge ok' : 'badge err'}>
-            Claude: {agentsHealth?.claude?.authenticated ? 'Ready' : 'Auth Needed'}
-          </span>
-          <span className={agentsHealth?.codex?.authenticated ? 'badge ok' : 'badge err'}>
-            Codex: {agentsHealth?.codex?.authenticated ? 'Ready' : 'Auth Needed'}
-          </span>
-          <button
-            className={(agentsHealth?.activeProcesses?.length || 0) > 0 ? 'primary' : ''}
-            onClick={() => setActivityOpen((v) => !v)}
-          >
-            {(agentsHealth?.activeProcesses?.length || 0) > 0 && <span className="spinner" />}
-            Live Activity ({agentsHealth?.activeProcesses?.length || 0})
-          </button>
-          <button onClick={() => navigateTab('approvals')}>
-            Approvals ({pendingApprovalsCount})
-          </button>
-          <button onClick={() => navigateTab('notifications')}>
-            Alerts ({unreadNotifsCount})
-          </button>
-          <button
-            onClick={() => {
-              setToken(null);
-              setAuthed(false);
-            }}
-          >
-            Sign Out
-          </button>
-        </div>
-      </header>
+      <TopBar
+        agentsHealth={agentsHealth}
+        pendingApprovalsCount={pendingApprovalsCount}
+        unreadNotifsCount={unreadNotifsCount}
+        onToggleActivity={() => setActivityOpen((v) => !v)}
+        onOpenApprovals={() => navigateTab('approvals')}
+        onOpenNotifications={() => navigateTab('notifications')}
+        onSignOut={() => {
+          setToken(null);
+          setAuthed(false);
+        }}
+      />
 
       <div className="layout">
-        <aside className="sidebar">
-          <button className="primary" onClick={() => navigateTab('new')}>
-            + Register / New Project
-          </button>
-          <div className="muted">Projects ({projects.length})</div>
-          {projects.map((p) => (
-            <div
-              key={p.id}
-              className={`project-item ${p.id === selectedProjectId ? 'selected' : ''}`}
-              onClick={() => {
-                const nextTab = tab === 'new' ? 'execution' : tab;
-                navigate(p.id, nextTab);
-              }}
-            >
-              <div className="row" style={{ justifyContent: 'space-between' }}>
-                <strong>{p.name}</strong>
-                <span className={statusBadgeClass(p.status)}>{p.status}</span>
-              </div>
-              <div className="muted" style={{ marginTop: 4 }}>
-                {p.completed_tasks ?? 0}/{p.total_tasks ?? 0} tasks | branch: {p.dev_branch}
-              </div>
-            </div>
-          ))}
-        </aside>
+        <ProjectSidebar
+          projects={projects}
+          selectedProjectId={selectedProjectId}
+          onNewProject={() => navigateTab('new')}
+          onSelectProject={(projectId) => {
+            const nextTab = tab === 'new' ? 'execution' : tab;
+            navigate(projectId, nextTab);
+          }}
+        />
 
         <main className="main">
-          {bannerError && (
-            <div
-              className="card"
-              style={{
-                borderColor: '#f85149',
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                gap: 12,
-              }}
-            >
-              <div>
-                <strong>Error:</strong> {bannerError}
-              </div>
-              <button
-                type="button"
-                aria-label="Dismiss error"
-                onClick={() => setBannerError('')}
-                style={{ padding: '2px 8px', fontSize: 13 }}
-              >
-                ×
-              </button>
-            </div>
-          )}
-          {bannerSuccess && (
-            <div
-              className="card"
-              style={{
-                borderColor: '#3fb950',
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                gap: 12,
-              }}
-            >
-              <div>{bannerSuccess}</div>
-              <button
-                type="button"
-                aria-label="Dismiss notice"
-                onClick={() => setBannerSuccess('')}
-                style={{ padding: '2px 8px', fontSize: 13 }}
-              >
-                ×
-              </button>
-            </div>
-          )}
+          <StatusBanners
+            error={bannerError}
+            success={bannerSuccess}
+            onDismissError={() => setBannerError('')}
+            onDismissSuccess={() => setBannerSuccess('')}
+          />
 
-          <div className="tabs">
-            <button
-              className={tab === 'roadmap' ? 'active' : ''}
-              onClick={() => navigateTab('roadmap')}
-              disabled={!projectDetail}
-            >
-              Roadmap &amp; Milestones ({projectDetail?.milestones?.length ?? 0})
-            </button>
-            <button
-              className={tab === 'execution' ? 'active' : ''}
-              onClick={() => navigateTab('execution')}
-            >
-              Active Execution
-            </button>
-            <button
-              className={tab === 'analytics' ? 'active' : ''}
-              onClick={() => navigateTab('analytics')}
-              disabled={!projectDetail}
-            >
-              Analytics &amp; Cost
-            </button>
-            <button
-              className={tab === 'logs' ? 'active' : ''}
-              onClick={() => navigateTab('logs')}
-              disabled={!projectDetail}
-            >
-              Agent Logs ({dbLogs.executions.length})
-            </button>
-            <button
-              className={tab === 'refinement' ? 'active' : ''}
-              onClick={() => navigateTab('refinement')}
-              disabled={!projectDetail}
-            >
-              Refinement Studio (No-Code)
-            </button>
-            <button
-              className={tab === 'settings' ? 'active' : ''}
-              onClick={() => navigateTab('settings')}
-              disabled={!projectDetail}
-            >
-              Project Settings
-            </button>
-            <button
-              className={tab === 'approvals' ? 'active' : ''}
-              onClick={() => navigateTab('approvals')}
-            >
-              Human Approvals ({pendingApprovalsCount})
-            </button>
-            <button
-              className={tab === 'notifications' ? 'active' : ''}
-              onClick={() => navigateTab('notifications')}
-            >
-              Notifications ({unreadNotifsCount})
-            </button>
-          </div>
+          <DashboardTabs
+            tab={tab}
+            hasProject={Boolean(projectDetail)}
+            milestonesCount={projectDetail?.milestones?.length ?? 0}
+            executionsCount={dbLogs.executions.length}
+            pendingApprovalsCount={pendingApprovalsCount}
+            unreadNotifsCount={unreadNotifsCount}
+            onSelectTab={(nextTab) => navigateTab(nextTab)}
+          />
 
           {tab === 'new' && (
             <NewProjectPage

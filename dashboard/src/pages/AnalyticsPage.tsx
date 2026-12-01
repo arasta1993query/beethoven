@@ -1,4 +1,7 @@
-import { AnalyticsPanel, type ProjectAnalytics } from '../components/AnalyticsPanel';
+import {
+  AnalyticsPanel,
+  type ProjectAnalytics,
+} from '../features/analytics/components/AnalyticsPanel';
 
 export interface AnalyticsPageProps {
   projectName: string;
