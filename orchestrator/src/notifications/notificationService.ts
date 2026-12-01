@@ -66,11 +66,15 @@ export class NotificationService {
       telegramBotService.isConfigured() &&
       !APPROVAL_GATE_EVENT_TYPES.has(input.eventType)
     ) {
-      this.sendTelegramIfEnabled(notificationId, input.title, input.message, severity).catch(
-        (err) => {
-          logger.warn({ err }, 'Telegram notification delivery failed');
-        },
-      );
+      this.sendTelegramIfEnabled(
+        notificationId,
+        input.projectId ?? null,
+        input.title,
+        input.message,
+        severity,
+      ).catch((err) => {
+        logger.warn({ err }, 'Telegram notification delivery failed');
+      });
     }
 
     // Optional n8n webhook relay
@@ -83,6 +87,7 @@ export class NotificationService {
 
   private async sendTelegramIfEnabled(
     notificationId: string | undefined,
+    projectId: string | null,
     title: string,
     message: string,
     severity: NotificationSeverity,
@@ -97,7 +102,7 @@ export class NotificationService {
           ? '⚠️'
           : '🔔';
     const text = `${icon} [Beethoven | ${severity.toUpperCase()}]\n${title}\n\n${message}`;
-    await telegramBotService.broadcastToApprovedUsers(text.slice(0, 3900));
+    await telegramBotService.broadcastProjectNotification(projectId, text.slice(0, 3900));
     if (notificationId) {
       await query('UPDATE notifications SET telegram_sent_at = NOW() WHERE id = $1', [
         notificationId,

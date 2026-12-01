@@ -46,7 +46,8 @@ export function useDashboardRouter(options?: UseDashboardRouterOptions) {
     (nextTab: DashboardTab, mode: 'push' | 'replace' = 'push') => {
       setTab(nextTab);
       tabRef.current = nextTab;
-      syncBrowserUrl(nextTab === 'new' ? null : selectedProjectIdRef.current, nextTab, mode);
+      const isGlobal = nextTab === 'new' || nextTab === 'telegram';
+      syncBrowserUrl(isGlobal ? null : selectedProjectIdRef.current, nextTab, mode);
     },
     [],
   );
@@ -55,6 +56,7 @@ export function useDashboardRouter(options?: UseDashboardRouterOptions) {
     (projects: Array<{ id: string }>) => {
       const currentProjectId = selectedProjectIdRef.current;
       const currentTab = tabRef.current;
+      const isGlobal = currentTab === 'new' || currentTab === 'telegram';
 
       if (projects.length > 0) {
         const hasValidSelection =
@@ -63,16 +65,21 @@ export function useDashboardRouter(options?: UseDashboardRouterOptions) {
           const fallbackId = projects[0].id;
           setSelectedProjectId(fallbackId);
           selectedProjectIdRef.current = fallbackId;
-          if (currentTab !== 'new') {
+          if (!isGlobal) {
             syncBrowserUrl(fallbackId, currentTab, 'replace');
           }
-        } else if (currentTab !== 'new') {
+        } else if (!isGlobal) {
           syncBrowserUrl(currentProjectId, currentTab, 'replace');
         }
       } else if (currentProjectId) {
         setSelectedProjectId(null);
         selectedProjectIdRef.current = null;
-        if (currentTab !== 'new' && currentTab !== 'approvals' && currentTab !== 'notifications') {
+        if (
+          currentTab !== 'new' &&
+          currentTab !== 'telegram' &&
+          currentTab !== 'approvals' &&
+          currentTab !== 'notifications'
+        ) {
           navigate(null, 'new', 'replace');
         }
       }
@@ -99,7 +106,7 @@ export function useDashboardRouter(options?: UseDashboardRouterOptions) {
     (projectName?: string) => {
       const tabLabel = TAB_TITLES[tab];
       document.title =
-        tab === 'new' || !projectName
+        tab === 'new' || tab === 'telegram' || !projectName
           ? `${tabLabel} — Beethoven`
           : `${projectName} · ${tabLabel} — Beethoven`;
     },

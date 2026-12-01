@@ -2,7 +2,9 @@ export interface TopBarProps {
   agentsHealth: any;
   pendingApprovalsCount: number;
   unreadNotifsCount: number;
+  isTelegramActive?: boolean;
   onToggleActivity: () => void;
+  onOpenTelegram: () => void;
   onOpenApprovals: () => void;
   onOpenNotifications: () => void;
   onSignOut: () => void;
@@ -12,7 +14,9 @@ export function TopBar({
   agentsHealth,
   pendingApprovalsCount,
   unreadNotifsCount,
+  isTelegramActive,
   onToggleActivity,
+  onOpenTelegram,
   onOpenApprovals,
   onOpenNotifications,
   onSignOut,
@@ -43,6 +47,9 @@ export function TopBar({
           {activeCount > 0 && <span className="spinner" />}
           Live Activity
           <span className="tab-count">{activeCount}</span>
+        </button>
+        <button className={isTelegramActive ? 'primary' : ''} onClick={onOpenTelegram}>
+          Telegram Bot
         </button>
         <button onClick={onOpenApprovals}>
           Approvals

@@ -38,8 +38,10 @@ export function TelegramUsersCard({
         <div className="card" style={{ borderColor: 'rgba(251, 191, 36, 0.45)' }}>
           <h3 style={{ marginTop: 0 }}>Pending Join Requests ({pendingUsers.length})</h3>
           <p className="muted" style={{ marginTop: -6 }}>
-            New accounts default to <strong>Read-Only</strong> (even the very first user). Approve
-            below and optionally promote your own account to Primary Admin.
+            Every new account joins as non-admin (<strong>Read-Only</strong> default, even the first
+            user). Approve below, then either mark your own account as{' '}
+            <strong>Primary System Admin</strong> or grant per-project roles inside each project's{' '}
+            <strong>Project Settings</strong>.
           </p>
           <table>
             <thead>
@@ -69,16 +71,7 @@ export function TelegramUsersCard({
                           void onUpdateUser(u.chat_id, { status: 'approved', role: 'readonly' })
                         }
                       >
-                        Approve (Read-Only)
-                      </button>
-                      <button
-                        className="primary"
-                        disabled={busy}
-                        onClick={() =>
-                          void onUpdateUser(u.chat_id, { status: 'approved', role: 'write' })
-                        }
-                      >
-                        Approve (Read &amp; Write)
+                        Approve Member
                       </button>
                       <button
                         className="danger"
@@ -101,9 +94,10 @@ export function TelegramUsersCard({
           <div>
             <h3 style={{ margin: 0 }}>Authorized Telegram Members ({approvedUsers.length})</h3>
             <div className="muted">
-              <strong>Read-Only</strong> members can inspect status, milestones &amp; quotas.{' '}
-              <strong>Read &amp; Write</strong> and the designated <strong>Primary Admin</strong>{' '}
-              can pause/resume, approve gates, and trigger Auto-Refine.
+              The <strong>Primary System Admin</strong> has full access to all projects &amp;
+              approvals. Non-admin members only see projects explicitly granted to them in each
+              project's <strong>Settings → Telegram Access</strong> (as Read-Only, Write, or Project
+              Admin).
             </div>
           </div>
         </div>
@@ -119,8 +113,8 @@ export function TelegramUsersCard({
               <tr>
                 <th>Account</th>
                 <th>Chat ID</th>
-                <th>Access Level</th>
-                <th>Permissions &amp; Owner</th>
+                <th>Global Role</th>
+                <th>Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -136,34 +130,20 @@ export function TelegramUsersCard({
                     </td>
                     <td>
                       {isAdmin ? (
-                        <span className="badge purple">★ Primary Admin (Owner)</span>
-                      ) : u.role === 'write' ? (
-                        <span className="badge ok">Read &amp; Write</span>
+                        <span className="badge purple">★ Primary System Admin (All Projects)</span>
                       ) : (
-                        <span className="badge info">Read-Only</span>
+                        <span className="badge info">Member (Per-Project Permissions)</span>
                       )}
                     </td>
                     <td>
                       <div className="row" style={{ gap: 6 }}>
                         {!isAdmin && (
                           <button
-                            disabled={busy}
-                            onClick={() =>
-                              void onUpdateUser(u.chat_id, {
-                                role: u.role === 'write' ? 'readonly' : 'write',
-                              })
-                            }
-                          >
-                            {u.role === 'write' ? 'Switch to Read-Only' : 'Grant Write Access'}
-                          </button>
-                        )}
-                        {!isAdmin && (
-                          <button
                             className="primary"
                             disabled={busy}
                             onClick={() => void onUpdateUser(u.chat_id, { isAdmin: true })}
                           >
-                            ★ Mark as Admin (Me)
+                            ★ Mark as System Admin (Me)
                           </button>
                         )}
                         <button
@@ -209,7 +189,7 @@ export function TelegramUsersCard({
                         void onUpdateUser(u.chat_id, { status: 'approved', role: 'readonly' })
                       }
                     >
-                      Re-Approve (Read-Only)
+                      Re-Approve
                     </button>
                     <button
                       className="danger"

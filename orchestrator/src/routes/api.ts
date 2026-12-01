@@ -1115,5 +1115,24 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
     res.json({ ok: true });
   });
 
+  router.get('/projects/:id/telegram-permissions', async (req, res) => {
+    const members = await telegramBotService.getProjectPermissions(req.params.id);
+    res.json({ members });
+  });
+
+  router.put('/projects/:id/telegram-permissions/:chatId', async (req, res) => {
+    const { role } = req.body || {};
+    if (!['none', 'readonly', 'write', 'project_admin'].includes(role)) {
+      res.status(400).json({ error: 'role must be none, readonly, write, or project_admin' });
+      return;
+    }
+    const members = await telegramBotService.setProjectPermission(
+      req.params.id,
+      req.params.chatId,
+      role,
+    );
+    res.json({ members });
+  });
+
   return router;
 }

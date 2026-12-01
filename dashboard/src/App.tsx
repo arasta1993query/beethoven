@@ -89,7 +89,9 @@ export function App() {
         agentsHealth={data.agentsHealth}
         pendingApprovalsCount={pendingApprovalsCount}
         unreadNotifsCount={unreadNotifsCount}
+        isTelegramActive={router.tab === 'telegram'}
         onToggleActivity={() => live.setActivityOpen((v) => !v)}
+        onOpenTelegram={() => router.navigateTab('telegram')}
         onOpenApprovals={() => router.navigateTab('approvals')}
         onOpenNotifications={() => router.navigateTab('notifications')}
         onSignOut={() => {
@@ -104,7 +106,8 @@ export function App() {
           selectedProjectId={router.selectedProjectId}
           onNewProject={() => router.navigateTab('new')}
           onSelectProject={(projectId) => {
-            const nextTab = router.tab === 'new' ? 'execution' : router.tab;
+            const nextTab =
+              router.tab === 'new' || router.tab === 'telegram' ? 'execution' : router.tab;
             router.navigate(projectId, nextTab);
           }}
         />
@@ -203,6 +206,7 @@ export function App() {
               busy={data.busy}
               runAction={data.runAction}
               setBannerSuccess={data.setBannerSuccess}
+              onOpenGlobalTelegram={() => router.navigateTab('telegram')}
             />
           )}
 

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { updateProjectSettings } from '../features/projects/api/projectsApi';
 import type { ModelOptions } from '../features/system/api/systemApi';
+import { ProjectTelegramAccessCard } from '../features/telegram/components/ProjectTelegramAccessCard';
 
 export interface SettingsPageProps {
   project: any;
@@ -8,6 +9,7 @@ export interface SettingsPageProps {
   busy: boolean;
   runAction: (fn: () => Promise<void>) => Promise<void>;
   setBannerSuccess: (msg: string) => void;
+  onOpenGlobalTelegram: () => void;
 }
 
 export function SettingsPage({
@@ -16,6 +18,7 @@ export function SettingsPage({
   busy,
   runAction,
   setBannerSuccess,
+  onOpenGlobalTelegram,
 }: SettingsPageProps) {
   const [editProj, setEditProj] = useState({
     name: '',
@@ -56,7 +59,8 @@ export function SettingsPage({
   }, [project?.id, project?.updated_at]);
 
   return (
-    <div className="card" style={{ maxWidth: 720 }}>
+    <>
+      <div className="card" style={{ maxWidth: 720 }}>
       <h3>Project Settings — {project.name}</h3>
       <p className="muted">
         Repo: <code>{project.repo_path}</code>
@@ -269,6 +273,14 @@ export function SettingsPage({
       >
         Save Settings
       </button>
-    </div>
+      </div>
+
+      <ProjectTelegramAccessCard
+        projectId={project.id}
+        projectName={project.name}
+        onOpenGlobalTelegram={onOpenGlobalTelegram}
+        setBannerSuccess={setBannerSuccess}
+      />
+    </>
   );
 }

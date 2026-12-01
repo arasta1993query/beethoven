@@ -85,10 +85,13 @@ export function buildRoutePath(projectId: string | null, tab: DashboardTab): str
   if (tab === 'new') {
     return '/projects/new';
   }
+  if (tab === 'telegram') {
+    return '/telegram';
+  }
   if (projectId) {
     return `/projects/${encodeURIComponent(projectId)}/${tab}`;
   }
-  if (tab === 'approvals' || tab === 'notifications' || tab === 'telegram') {
+  if (tab === 'approvals' || tab === 'notifications') {
     return `/${tab}`;
   }
   return '/';
