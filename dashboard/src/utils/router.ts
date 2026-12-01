@@ -1,0 +1,108 @@
+export type DashboardTab =
+  | 'roadmap'
+  | 'execution'
+  | 'analytics'
+  | 'logs'
+  | 'refinement'
+  | 'settings'
+  | 'approvals'
+  | 'notifications'
+  | 'new';
+
+export interface ParsedRoute {
+  projectId: string | null;
+  tab: DashboardTab;
+}
+
+const VALID_TABS = new Set<DashboardTab>([
+  'roadmap',
+  'execution',
+  'analytics',
+  'logs',
+  'refinement',
+  'settings',
+  'approvals',
+  'notifications',
+  'new',
+]);
+
+export const TAB_TITLES: Record<DashboardTab, string> = {
+  roadmap: 'Roadmap & Milestones',
+  execution: 'Active Execution',
+  analytics: 'Analytics & Cost',
+  logs: 'Agent Logs',
+  refinement: 'Refinement Studio',
+  settings: 'Project Settings',
+  approvals: 'Human Approvals',
+  notifications: 'Notifications',
+  new: 'New Project',
+};
+
+function isValidTab(value: string | undefined): value is DashboardTab {
+  return Boolean(value && VALID_TABS.has(value as DashboardTab));
+}
+
+export function parseRoute(pathname: string): ParsedRoute {
+  const segments = pathname
+    .split('/')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (segments.length === 0) {
+    return { projectId: null, tab: 'roadmap' };
+  }
+
+  // /projects/new
+  if (segments[0] === 'projects' && segments[1] === 'new') {
+    return { projectId: null, tab: 'new' };
+  }
+
+  // /projects/:projectId or /projects/:projectId/:tab
+  if (segments[0] === 'projects' && segments[1]) {
+    let projectId = segments[1];
+    try {
+      projectId = decodeURIComponent(segments[1]);
+    } catch {
+      // keep raw segment if malformed
+    }
+    const maybeTab = segments[2];
+    const tab: DashboardTab = isValidTab(maybeTab) && maybeTab !== 'new' ? maybeTab : 'roadmap';
+    return { projectId, tab };
+  }
+
+  // Top-level tab shortcuts: /approvals, /notifications, /new, /analytics, etc.
+  if (isValidTab(segments[0])) {
+    return { projectId: null, tab: segments[0] };
+  }
+
+  return { projectId: null, tab: 'roadmap' };
+}
+
+export function buildRoutePath(projectId: string | null, tab: DashboardTab): string {
+  if (tab === 'new') {
+    return '/projects/new';
+  }
+  if (projectId) {
+    return `/projects/${encodeURIComponent(projectId)}/${tab}`;
+  }
+  if (tab === 'approvals' || tab === 'notifications') {
+    return `/${tab}`;
+  }
+  return '/';
+}
+
+export function syncBrowserUrl(
+  projectId: string | null,
+  tab: DashboardTab,
+  mode: 'push' | 'replace' = 'push',
+): void {
+  const nextPath = buildRoutePath(projectId, tab);
+  if (window.location.pathname === nextPath) {
+    return;
+  }
+  if (mode === 'replace') {
+    window.history.replaceState(null, '', nextPath);
+  } else {
+    window.history.pushState(null, '', nextPath);
+  }
+}

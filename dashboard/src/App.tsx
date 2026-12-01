@@ -9,6 +9,12 @@ import {
   parseAgentLine,
 } from './components/LiveActivityPanel';
 import { TaskDetailModal } from './components/TaskDetailModal';
+import {
+  type DashboardTab,
+  parseRoute,
+  syncBrowserUrl,
+  TAB_TITLES,
+} from './utils/router';
 
 function statusBadgeClass(status: string): string {
   if (['COMPLETED', 'ACTIVE', 'approved'].includes(status)) return 'badge ok';
@@ -36,12 +42,75 @@ export function App() {
     claude: [{ id: '', label: 'CLI Default (Recommended)' }],
     codex: [{ id: '', label: 'CLI Default (Recommended)' }],
   });
+  const initialRoute = useRef(parseRoute(window.location.pathname)).current;
   const [projects, setProjects] = useState<any[]>([]);
-  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(initialRoute.projectId);
   const [projectDetail, setProjectDetail] = useState<any>(null);
   const [notifications, setNotifications] = useState<any[]>([]);
   const [approvals, setApprovals] = useState<any[]>([]);
-  const [tab, setTab] = useState<'roadmap' | 'execution' | 'analytics' | 'logs' | 'refinement' | 'settings' | 'approvals' | 'notifications' | 'new'>('roadmap');
+  const [tab, setTab] = useState<DashboardTab>(initialRoute.tab);
+  const selectedProjectIdRef = useRef<string | null>(selectedProjectId);
+  const tabRef = useRef<DashboardTab>(tab);
+
+  useEffect(() => {
+    selectedProjectIdRef.current = selectedProjectId;
+  }, [selectedProjectId]);
+
+  useEffect(() => {
+    tabRef.current = tab;
+  }, [tab]);
+
+  function navigate(
+    nextProjectId: string | null,
+    nextTab: DashboardTab,
+    mode: 'push' | 'replace' = 'push',
+  ) {
+    if (nextProjectId !== selectedProjectIdRef.current) {
+      setSelectedTaskId(null);
+      setExecMilestoneTab('ACTIVE');
+      setAnalytics(null);
+      setSelectedProjectId(nextProjectId);
+      selectedProjectIdRef.current = nextProjectId;
+    }
+    setTab(nextTab);
+    tabRef.current = nextTab;
+    syncBrowserUrl(nextProjectId, nextTab, mode);
+  }
+
+  function navigateTab(nextTab: DashboardTab, mode: 'push' | 'replace' = 'push') {
+    setTab(nextTab);
+    tabRef.current = nextTab;
+    syncBrowserUrl(nextTab === 'new' ? null : selectedProjectIdRef.current, nextTab, mode);
+  }
+
+  useEffect(() => {
+    const onPopState = () => {
+      const next = parseRoute(window.location.pathname);
+      if (next.projectId && next.projectId !== selectedProjectIdRef.current) {
+        setSelectedTaskId(null);
+        setExecMilestoneTab('ACTIVE');
+        setAnalytics(null);
+        setSelectedProjectId(next.projectId);
+        selectedProjectIdRef.current = next.projectId;
+      }
+      setTab(next.tab);
+      tabRef.current = next.tab;
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
+    const projectName =
+      projectDetail?.project?.id === selectedProjectId
+        ? projectDetail?.project?.name
+        : projects.find((p) => p.id === selectedProjectId)?.name;
+    const tabLabel = TAB_TITLES[tab];
+    document.title =
+      tab === 'new' || !projectName
+        ? `${tabLabel} — Beethoven`
+        : `${projectName} · ${tabLabel} — Beethoven`;
+  }, [projectDetail?.project?.id, projectDetail?.project?.name, projects, selectedProjectId, tab]);
   const [analytics, setAnalytics] = useState<ProjectAnalytics | null>(null);
   const [allowRefineDocEdits, setAllowRefineDocEdits] = useState(true);
   const [dbLogs, setDbLogs] = useState<{ executions: any[]; reviews: any[] }>({
@@ -175,8 +244,27 @@ export function App() {
       setNotifications(n.notifications);
       setDiscoveredRepos(d.repos || []);
       setModelOptions(m);
-      if (!selectedProjectId && p.projects.length > 0) {
-        setSelectedProjectId(p.projects[0].id);
+      const currentProjectId = selectedProjectIdRef.current;
+      const currentTab = tabRef.current;
+      if (p.projects.length > 0) {
+        const hasValidSelection =
+          Boolean(currentProjectId) && p.projects.some((proj) => proj.id === currentProjectId);
+        if (!hasValidSelection) {
+          const fallbackId = p.projects[0].id as string;
+          setSelectedProjectId(fallbackId);
+          selectedProjectIdRef.current = fallbackId;
+          if (currentTab !== 'new') {
+            syncBrowserUrl(fallbackId, currentTab, 'replace');
+          }
+        } else if (currentTab !== 'new') {
+          syncBrowserUrl(currentProjectId, currentTab, 'replace');
+        }
+      } else if (currentProjectId) {
+        setSelectedProjectId(null);
+        selectedProjectIdRef.current = null;
+        if (currentTab !== 'new' && currentTab !== 'approvals' && currentTab !== 'notifications') {
+          navigate(null, 'new', 'replace');
+        }
       }
     } catch (err) {
       if (err instanceof Error && err.message === 'Unauthorized') {
@@ -399,10 +487,10 @@ export function App() {
             {(agentsHealth?.activeProcesses?.length || 0) > 0 && <span className="spinner" />}
             Live Activity ({agentsHealth?.activeProcesses?.length || 0})
           </button>
-          <button onClick={() => setTab('approvals')}>
+          <button onClick={() => navigateTab('approvals')}>
             Approvals ({pendingApprovalsCount})
           </button>
-          <button onClick={() => setTab('notifications')}>
+          <button onClick={() => navigateTab('notifications')}>
             Alerts ({unreadNotifsCount})
           </button>
           <button
@@ -418,7 +506,7 @@ export function App() {
 
       <div className="layout">
         <aside className="sidebar">
-          <button className="primary" onClick={() => setTab('new')}>
+          <button className="primary" onClick={() => navigateTab('new')}>
             + Register / New Project
           </button>
           <div className="muted">Projects ({projects.length})</div>
@@ -427,8 +515,8 @@ export function App() {
               key={p.id}
               className={`project-item ${p.id === selectedProjectId ? 'selected' : ''}`}
               onClick={() => {
-                setSelectedProjectId(p.id);
-                if (tab === 'new') setTab('execution');
+                const nextTab = tab === 'new' ? 'execution' : tab;
+                navigate(p.id, nextTab);
               }}
             >
               <div className="row" style={{ justifyContent: 'space-between' }}>
@@ -493,54 +581,54 @@ export function App() {
           <div className="tabs">
             <button
               className={tab === 'roadmap' ? 'active' : ''}
-              onClick={() => setTab('roadmap')}
+              onClick={() => navigateTab('roadmap')}
               disabled={!projectDetail}
             >
               Roadmap & Milestones ({projectDetail?.milestones?.length ?? 0})
             </button>
             <button
               className={tab === 'execution' ? 'active' : ''}
-              onClick={() => setTab('execution')}
+              onClick={() => navigateTab('execution')}
             >
               Active Execution
             </button>
             <button
               className={tab === 'analytics' ? 'active' : ''}
-              onClick={() => setTab('analytics')}
+              onClick={() => navigateTab('analytics')}
               disabled={!projectDetail}
             >
               Analytics &amp; Cost
             </button>
             <button
               className={tab === 'logs' ? 'active' : ''}
-              onClick={() => setTab('logs')}
+              onClick={() => navigateTab('logs')}
               disabled={!projectDetail}
             >
               Agent Logs ({dbLogs.executions.length})
             </button>
             <button
               className={tab === 'refinement' ? 'active' : ''}
-              onClick={() => setTab('refinement')}
+              onClick={() => navigateTab('refinement')}
               disabled={!projectDetail}
             >
               Refinement Studio (No-Code)
             </button>
             <button
               className={tab === 'settings' ? 'active' : ''}
-              onClick={() => setTab('settings')}
+              onClick={() => navigateTab('settings')}
               disabled={!projectDetail}
             >
               Project Settings
             </button>
             <button
               className={tab === 'approvals' ? 'active' : ''}
-              onClick={() => setTab('approvals')}
+              onClick={() => navigateTab('approvals')}
             >
               Human Approvals ({pendingApprovalsCount})
             </button>
             <button
               className={tab === 'notifications' ? 'active' : ''}
-              onClick={() => setTab('notifications')}
+              onClick={() => navigateTab('notifications')}
             >
               Notifications ({unreadNotifsCount})
             </button>
@@ -738,8 +826,7 @@ export function App() {
                         initializeGitIfMissing: newProj.initializeGitIfMissing,
                       }),
                     });
-                    setSelectedProjectId(res.project.id);
-                    setTab('refinement');
+                    navigate(res.project.id, 'refinement');
                   })
                 }
               >
@@ -811,7 +898,7 @@ export function App() {
                             setBannerSuccess(
                               'Do It All started! Beethoven will run remaining milestones automatically (in parallel where safe).',
                             );
-                            setTab('execution');
+                            navigateTab('execution');
                           })
                         }
                       >
@@ -964,7 +1051,7 @@ export function App() {
                                         { method: 'POST' },
                                       );
                                       setBannerSuccess(`Started milestone ${m.milestone_key}!`);
-                                      setTab('execution');
+                                      navigateTab('execution');
                                     } finally {
                                       setRunningMilestoneKey(null);
                                     }
@@ -1628,7 +1715,7 @@ export function App() {
                   projectName={projectDetail.project.name}
                   onRoadmapSynced={() => {
                     if (selectedProjectId) void refreshProject(selectedProjectId);
-                    setTab('roadmap');
+                    navigateTab('roadmap');
                   }}
                 />
               ) : (
@@ -1723,7 +1810,7 @@ export function App() {
                         method: 'POST',
                         body: JSON.stringify({ additionalInstructions: planInstructions }),
                       });
-                      setTab('execution');
+                      navigateTab('execution');
                     })
                   }
                 >
