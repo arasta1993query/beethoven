@@ -1262,7 +1262,17 @@ export function App() {
                                 onClick={() => setSelectedTaskId(t.id)}
                               >
                                 <td><strong>{t.task_key}</strong></td>
-                                <td>{t.title}</td>
+                                <td>
+                                  <div>{t.title}</div>
+                                  {(t.codex_effort || t.review_model || t.review_effort) && (
+                                    <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
+                                      codex: <code>{t.codex_effort || 'default'}</code> · review:{' '}
+                                      <code>
+                                        {t.review_model || 'default'}/{t.review_effort || 'default'}
+                                      </code>
+                                    </div>
+                                  )}
+                                </td>
                                 <td>
                                   <span className={statusBadgeClass(t.status)}>
                                     {t.awaiting_claude_cooldown ? 'WAITING REVIEW' : t.status}

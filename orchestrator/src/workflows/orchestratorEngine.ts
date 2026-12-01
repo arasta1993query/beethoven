@@ -123,6 +123,10 @@ export interface TaskRow {
   lease_owner: string | null;
   lease_expires_at: string | null;
   awaiting_claude_cooldown?: number | boolean | null;
+  codex_model?: string | null;
+  codex_effort?: string | null;
+  review_model?: string | null;
+  review_effort?: string | null;
   last_error: string | null;
   created_at: string;
 }
@@ -592,12 +596,17 @@ export class OrchestratorEngine {
     const inserted: TaskRow[] = [];
     for (const t of tasks) {
       const taskMilestone = t.milestoneKey || milestone;
+      const defaultCodexEffort =
+        t.estimatedComplexity === 'high' ? 'high' : t.estimatedComplexity === 'low' ? 'low' : 'medium';
+      const defaultReviewModel = t.estimatedComplexity === 'high' ? 'opus' : 'sonnet';
+      const defaultReviewEffort = t.estimatedComplexity === 'low' ? 'low' : 'medium';
       const res = await query<TaskRow>(
         `INSERT INTO tasks (
           project_id, task_key, milestone, title, description, implementation_prompt,
           dependencies, parallelizable, priority, estimated_complexity,
+          codex_model, codex_effort, review_model, review_effort,
           allowed_files, acceptance_criteria, verification_commands, requires_human_approval, status
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11::jsonb,$12::jsonb,$13::jsonb,$14,$15)
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16::jsonb,$17::jsonb,$18,$19)
         RETURNING *`,
         [
           projectId,
@@ -610,6 +619,10 @@ export class OrchestratorEngine {
           t.parallelizable,
           t.priority,
           t.estimatedComplexity,
+          t.codexModel ?? null,
+          t.codexEffort ?? defaultCodexEffort,
+          t.reviewModel ?? defaultReviewModel,
+          t.reviewEffort ?? defaultReviewEffort,
           JSON.stringify(t.allowedFiles),
           JSON.stringify(t.acceptanceCriteria),
           JSON.stringify(t.verificationCommands),
@@ -1487,6 +1500,9 @@ export class OrchestratorEngine {
             ]);
           }
 
+          const taskCodexModel = task.codex_model || project.codex_model;
+          const taskCodexEffort = task.codex_effort || project.codex_effort || 'medium';
+
           let implResult = await this.runTrackedAgent({
             projectId,
             taskId,
@@ -1495,7 +1511,8 @@ export class OrchestratorEngine {
             phase: 'implementing',
             workingDir: worktreePath,
             prompt: implPrompt,
-            model: project.codex_model,
+            model: taskCodexModel,
+            effort: taskCodexEffort,
             resumeExternalSessionId: codexExternalId,
           });
 
@@ -1521,7 +1538,8 @@ export class OrchestratorEngine {
               phase: 'implementing',
               workingDir: worktreePath,
               prompt: `TIMEOUT RESUME: Your previous Codex run timed out after making partial progress in this worktree. Run \`git status\` / \`git diff --stat\`, do NOT redo completed work, finish any remaining acceptance criteria, and ensure verification commands pass.`,
-              model: project.codex_model,
+              model: taskCodexModel,
+              effort: taskCodexEffort,
               resumeExternalSessionId: codexExternalId,
             });
             if (implResult.sessionId) {
@@ -1708,7 +1726,8 @@ export class OrchestratorEngine {
               phase: 'fixing',
               workingDir: worktreePath,
               prompt: fixPrompt,
-              model: project.codex_model,
+              model: task.codex_model || project.codex_model,
+              effort: task.codex_effort || project.codex_effort || 'medium',
               resumeExternalSessionId: codexExternalId,
             });
 
@@ -2221,6 +2240,9 @@ export class OrchestratorEngine {
           ? basePrompt
           : `${basePrompt}\n\nYour previous output was not valid JSON matching the schema. Return ONLY valid JSON.`;
 
+      const taskReviewModel = task.review_model || project.claude_model;
+      const taskReviewEffort = task.review_effort || project.claude_effort || 'medium';
+
       let execOut = await this.runTrackedAgentWithId({
         projectId: project.id,
         taskId: task.id,
@@ -2229,7 +2251,8 @@ export class OrchestratorEngine {
         phase: 'reviewing',
         workingDir: params.worktreePath,
         prompt,
-        model: project.claude_model,
+        model: taskReviewModel,
+        effort: taskReviewEffort,
         systemPrompt: CLAUDE_ARCHITECT_SYSTEM_PROMPT,
         externalSessionId: isNew && parseTry === 0 ? reviewExternalId : undefined,
         resumeExternalSessionId: isNew && parseTry === 0 ? undefined : reviewExternalId,

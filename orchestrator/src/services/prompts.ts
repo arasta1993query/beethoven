@@ -85,6 +85,10 @@ export function buildMultiMilestonePlanningPrompt(params: {
     '- If 2 target milestones (or independent tasks within them) touch NON-OVERLAPPING files/modules, give them distinct non-overlapping allowedFiles and set parallelizable: true with dependencies: [] so Beethoven runs 2 Codex workers in parallel!',
     '- Set each task\'s "milestoneKey" field to the exact milestoneKey it belongs to (e.g., "M2" or "M3").',
     '- Provide thorough, self-contained implementationPrompt instructions, concrete acceptanceCriteria, and valid verificationCommands for each task.',
+    '- SMART QUOTA ROUTING: For every task, set optimal per-task model & effort fields to conserve 5-hour quota without hurting quality:',
+    '  * codexEffort: "low" for routine UI/CRUD/wiring/tests/config, "medium" for standard feature modules, "high" ONLY for complex concurrency/sync/engine/security logic.',
+    '  * reviewModel: "sonnet" for low/medium routine tasks (~5x cheaper), "opus" ONLY for high-complexity/security/core-architecture tasks.',
+    '  * reviewEffort: "low" for simple tasks, "medium" for standard/complex tasks, "high" only for critical security/data-integrity tasks.',
     '- Return strictly valid JSON matching the required schema.',
   ]
     .filter(Boolean)
@@ -112,6 +116,7 @@ export function buildPlanningPrompt(params: {
     '- Specify allowedFiles when possible so parallel workers do not collide.',
     '- Provide concrete acceptanceCriteria and verificationCommands that match the project stack.',
     '- Set requiresHumanApproval: true ONLY for high-risk tasks (destructive migrations, production deploys, major auth/security architecture changes).',
+    '- SMART QUOTA ROUTING: For every task, set codexEffort ("low"|"medium"|"high"), reviewModel ("sonnet"|"opus"), and reviewEffort ("low"|"medium"|"high"): use "low" + "sonnet" for routine UI/CRUD/tests, "medium" + "sonnet" for standard features, and "high" / "opus" ONLY for complex architecture, sync, concurrency, or security-critical tasks.',
     '- Return strictly valid JSON matching the required schema.',
   ]
     .filter(Boolean)

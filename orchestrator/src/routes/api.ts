@@ -853,8 +853,12 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
         verification_commands = COALESCE($9::jsonb, verification_commands),
         requires_human_approval = COALESCE($10, requires_human_approval),
         max_review_attempts = COALESCE($11, max_review_attempts),
+        codex_model = COALESCE($12, codex_model),
+        codex_effort = COALESCE($13, codex_effort),
+        review_model = COALESCE($14, review_model),
+        review_effort = COALESCE($15, review_effort),
         updated_at = NOW()
-       WHERE id = $12 RETURNING *`,
+       WHERE id = $16 RETURNING *`,
       [
         d.title ?? null,
         d.description ?? null,
@@ -867,6 +871,10 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
         d.verificationCommands ? JSON.stringify(d.verificationCommands) : null,
         d.requiresHumanApproval ?? null,
         d.maxReviewAttempts ?? null,
+        d.codexModel ?? null,
+        d.codexEffort ?? null,
+        d.reviewModel ?? null,
+        d.reviewEffort ?? null,
         req.params.id,
       ],
     );
