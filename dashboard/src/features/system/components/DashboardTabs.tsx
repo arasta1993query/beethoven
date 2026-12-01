@@ -20,13 +20,14 @@ export function DashboardTabs({
   onSelectTab,
 }: DashboardTabsProps) {
   return (
-    <div className="tabs">
+    <nav className="tabs" aria-label="Workspace sections">
       <button
         className={tab === 'roadmap' ? 'active' : ''}
         onClick={() => onSelectTab('roadmap')}
         disabled={!hasProject}
       >
-        Roadmap &amp; Milestones ({milestonesCount})
+        Roadmap &amp; Milestones
+        <span className="tab-count">{milestonesCount}</span>
       </button>
       <button
         className={tab === 'execution' ? 'active' : ''}
@@ -46,34 +47,37 @@ export function DashboardTabs({
         onClick={() => onSelectTab('logs')}
         disabled={!hasProject}
       >
-        Agent Logs ({executionsCount})
+        Agent Logs
+        <span className="tab-count">{executionsCount}</span>
       </button>
       <button
         className={tab === 'refinement' ? 'active' : ''}
         onClick={() => onSelectTab('refinement')}
         disabled={!hasProject}
       >
-        Refinement Studio (No-Code)
+        Refinement Studio
       </button>
       <button
         className={tab === 'settings' ? 'active' : ''}
         onClick={() => onSelectTab('settings')}
         disabled={!hasProject}
       >
-        Project Settings
+        Settings
       </button>
       <button
         className={tab === 'approvals' ? 'active' : ''}
         onClick={() => onSelectTab('approvals')}
       >
-        Human Approvals ({pendingApprovalsCount})
+        Approvals
+        {pendingApprovalsCount > 0 && <span className="tab-count">{pendingApprovalsCount}</span>}
       </button>
       <button
         className={tab === 'notifications' ? 'active' : ''}
         onClick={() => onSelectTab('notifications')}
       >
-        Notifications ({unreadNotifsCount})
+        Notifications
+        {unreadNotifsCount > 0 && <span className="tab-count">{unreadNotifsCount}</span>}
       </button>
-    </div>
+    </nav>
   );
 }

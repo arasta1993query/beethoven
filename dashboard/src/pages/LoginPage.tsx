@@ -24,27 +24,39 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
   }
 
   return (
-    <div className="login-box">
-      <h2 style={{ marginTop: 0 }}>Beethoven Orchestrator</h2>
-      <p className="muted">Sign in to manage Claude Code &amp; Codex autonomous workflows.</p>
-      <form onSubmit={handleLogin}>
-        <div className="field">
-          <label>Username</label>
-          <input value={username} onChange={(e) => setUsername(e.target.value)} />
+    <div className="login-shell">
+      <div className="login-box">
+        <div className="brand" style={{ marginBottom: 14 }}>
+          <div className="brand-mark" aria-hidden="true">
+            B
+          </div>
+          <div>
+            <h2 style={{ margin: 0, fontSize: 19 }}>Beethoven</h2>
+            <div className="muted">AI Development Orchestrator</div>
+          </div>
         </div>
-        <div className="field">
-          <label>Password</label>
-          <input
-            type="password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-          />
-        </div>
-        {loginError && <p style={{ color: '#f85149', fontSize: 13 }}>{loginError}</p>}
-        <button type="submit" className="primary" style={{ width: '100%' }}>
-          Sign In
-        </button>
-      </form>
+        <p className="muted" style={{ marginBottom: 18 }}>
+          Sign in to manage Claude Code &amp; Codex autonomous workflows.
+        </p>
+        <form onSubmit={handleLogin}>
+          <div className="field">
+            <label>Username</label>
+            <input value={username} onChange={(e) => setUsername(e.target.value)} />
+          </div>
+          <div className="field">
+            <label>Password</label>
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+            />
+          </div>
+          {loginError && <p style={{ color: '#f87171', fontSize: 13 }}>{loginError}</p>}
+          <button type="submit" className="primary" style={{ width: '100%', marginTop: 6 }}>
+            Sign In
+          </button>
+        </form>
+      </div>
     </div>
   );
 }
