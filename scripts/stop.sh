@@ -4,9 +4,13 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-if systemctl --user is-active --quiet beethoven-orchestrator.service 2>/dev/null; then
+if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet beethoven-orchestrator.service 2>/dev/null; then
   echo "Stopping Beethoven systemd --user service..."
   systemctl --user stop beethoven-orchestrator.service
+fi
+if [ "$(uname -s)" = "Darwin" ] && [ -f "$HOME/Library/LaunchAgents/com.beethoven.orchestrator.plist" ]; then
+  echo "Stopping Beethoven macOS LaunchAgent..."
+  launchctl unload "$HOME/Library/LaunchAgents/com.beethoven.orchestrator.plist" 2>/dev/null || true
 fi
 
 PID_FILE="$ROOT_DIR/data/orchestrator.pid"

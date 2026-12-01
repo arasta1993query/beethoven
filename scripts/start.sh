@@ -16,9 +16,14 @@ set +a
 PID_FILE="$ROOT_DIR/data/orchestrator.pid"
 mkdir -p "$ROOT_DIR/data/worktrees" "$ROOT_DIR/logs"
 
-# If systemd --user service is active, report it
-if systemctl --user is-active --quiet beethoven-orchestrator.service 2>/dev/null; then
+# If systemd --user or macOS launchd service is active, report it
+if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet beethoven-orchestrator.service 2>/dev/null; then
   echo "Beethoven Orchestrator is already running via systemd --user."
+  echo "Dashboard: http://localhost:${ORCHESTRATOR_PORT:-4710}"
+  exit 0
+fi
+if [ "$(uname -s)" = "Darwin" ] && launchctl list com.beethoven.orchestrator >/dev/null 2>&1; then
+  echo "Beethoven Orchestrator is already running via macOS LaunchAgent."
   echo "Dashboard: http://localhost:${ORCHESTRATOR_PORT:-4710}"
   exit 0
 fi
@@ -34,12 +39,23 @@ if [ -f "$PID_FILE" ]; then
   rm -f "$PID_FILE"
 fi
 
+port_in_use() {
+  local p="$1"
+  if command -v ss >/dev/null 2>&1; then
+    ss -tln "( sport = :$p )" 2>/dev/null | grep -q ":$p"
+  elif command -v lsof >/dev/null 2>&1; then
+    lsof -iTCP:"$p" -sTCP:LISTEN -Pn >/dev/null 2>&1
+  else
+    return 1
+  fi
+}
+
 # Detect port conflict and pick next free port if preferred port is occupied
 PORT="${ORCHESTRATOR_PORT:-4710}"
-if ss -tln "( sport = :$PORT )" 2>/dev/null | grep -q ":$PORT"; then
+if port_in_use "$PORT"; then
   echo "WARNING: Preferred port $PORT is already in use; searching for an available port..."
   for candidate in 4711 4712 4713 10100 10101; do
-    if ! ss -tln "( sport = :$candidate )" 2>/dev/null | grep -q ":$candidate"; then
+    if ! port_in_use "$candidate"; then
       PORT="$candidate"
       echo "Using fallback port $PORT."
       break
@@ -47,16 +63,24 @@ if ss -tln "( sport = :$PORT )" 2>/dev/null | grep -q ":$PORT"; then
   done
 fi
 
-echo "Starting local n8n (SQLite)..."
-ORCHESTRATOR_PORT="$PORT" docker compose up -d n8n
+if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  echo "Starting optional local n8n (SQLite)..."
+  ORCHESTRATOR_PORT="$PORT" docker compose up -d n8n || true
+fi
 
 echo "Ensuring SQLite migrations are up to date..."
 (cd "$ROOT_DIR/orchestrator" && npm run migrate >/dev/null)
 
 echo "Starting Beethoven Orchestrator & Dashboard on http://127.0.0.1:${PORT} ..."
-setsid -f env ORCHESTRATOR_PORT="$PORT" ORCHESTRATOR_HOST="127.0.0.1" \
-  node "$ROOT_DIR/orchestrator/dist/index.js" \
-  </dev/null >> "$ROOT_DIR/logs/orchestrator.log" 2>> "$ROOT_DIR/logs/orchestrator.err.log"
+if command -v setsid >/dev/null 2>&1; then
+  setsid -f env ORCHESTRATOR_PORT="$PORT" ORCHESTRATOR_HOST="127.0.0.1" \
+    node "$ROOT_DIR/orchestrator/dist/index.js" \
+    </dev/null >> "$ROOT_DIR/logs/orchestrator.log" 2>> "$ROOT_DIR/logs/orchestrator.err.log"
+else
+  nohup env ORCHESTRATOR_PORT="$PORT" ORCHESTRATOR_HOST="127.0.0.1" \
+    node "$ROOT_DIR/orchestrator/dist/index.js" \
+    </dev/null >> "$ROOT_DIR/logs/orchestrator.log" 2>> "$ROOT_DIR/logs/orchestrator.err.log" &
+fi
 
 STARTED=false
 for _ in $(seq 1 25); do
