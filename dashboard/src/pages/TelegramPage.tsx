@@ -7,6 +7,7 @@ import {
   updateTelegramSettings,
   updateTelegramUser,
 } from '../features/telegram/api/telegramApi';
+import { TelegramAuditCard } from '../features/telegram/components/TelegramAuditCard';
 import { TelegramSettingsCard } from '../features/telegram/components/TelegramSettingsCard';
 import { TelegramUsersCard } from '../features/telegram/components/TelegramUsersCard';
 
@@ -90,6 +91,8 @@ export function TelegramPage({ setBannerError, setBannerSuccess }: TelegramPageP
           }, 'Telegram member removed.')
         }
       />
+
+      <TelegramAuditCard />
     </>
   );
 }

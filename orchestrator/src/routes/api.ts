@@ -15,6 +15,7 @@ import { COUNCIL_ROLES, councilService } from '../services/councilService.js';
 import { readExecutionLogFile } from '../services/executionLogStore.js';
 import { processRegistry } from '../services/processRegistry.js';
 import { assertAllowedRepoPath, slugify } from '../services/security.js';
+import { listTelegramAudit } from '../services/telegramAuditService.js';
 import { telegramBotService } from '../services/telegramBotService.js';
 import type { OrchestratorEngine } from '../workflows/orchestratorEngine.js';
 
@@ -1113,6 +1114,20 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
   router.delete('/telegram/users/:chatId', async (req, res) => {
     await telegramBotService.deleteUser(req.params.chatId);
     res.json({ ok: true });
+  });
+
+  router.get('/telegram/audit', async (req, res) => {
+    const projectId =
+      typeof req.query.projectId === 'string' && req.query.projectId.trim()
+        ? req.query.projectId.trim()
+        : undefined;
+    const limit =
+      typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : 100;
+    const entries = await listTelegramAudit({
+      projectId,
+      limit: Number.isFinite(limit) ? limit : 100,
+    });
+    res.json({ entries });
   });
 
   router.get('/projects/:id/telegram-permissions', async (req, res) => {

@@ -1,10 +1,7 @@
 import { config } from '../config/env.js';
 import { query } from '../db/pool.js';
 import { eventBus, logger } from '../services/logger.js';
-import {
-  isTelegramNotificationsEnabled,
-  telegramBotService,
-} from '../services/telegramBotService.js';
+import { telegramBotService } from '../services/telegramBotService.js';
 
 const APPROVAL_GATE_EVENT_TYPES = new Set([
   'plan_approval',
@@ -92,9 +89,6 @@ export class NotificationService {
     message: string,
     severity: NotificationSeverity,
   ): Promise<void> {
-    const enabled = await isTelegramNotificationsEnabled();
-    if (!enabled) return;
-
     const icon =
       severity === 'critical' || severity === 'error'
         ? '🚨'

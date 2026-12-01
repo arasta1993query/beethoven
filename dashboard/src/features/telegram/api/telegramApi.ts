@@ -83,6 +83,27 @@ export function getProjectTelegramPermissions(projectId: string) {
   );
 }
 
+export interface TelegramAuditEntry {
+  id: string;
+  project_id: string | null;
+  project_name?: string | null;
+  actor_chat_id: string;
+  actor_name: string;
+  actor_role: string;
+  action_type: string;
+  target_id: string | null;
+  decision: string | null;
+  content: string;
+  created_at: string;
+}
+
+export function getTelegramAudit(projectId?: string, limit = 100) {
+  const params = new URLSearchParams();
+  if (projectId) params.set('projectId', projectId);
+  params.set('limit', String(limit));
+  return apiFetch<{ entries: TelegramAuditEntry[] }>(`/telegram/audit?${params.toString()}`);
+}
+
 export function setProjectTelegramPermission(
   projectId: string,
   chatId: string,

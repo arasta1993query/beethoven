@@ -6,10 +6,21 @@ import { type AgentQuotaStatus, getAgentQuotaSummary } from './agentQuotaService
 import { councilService } from './councilService.js';
 import { eventBus, type LiveEvent, logger } from './logger.js';
 import { processRegistry } from './processRegistry.js';
+import {
+  addCouncilNote,
+  listCouncilNotes,
+  recordTelegramAudit,
+} from './telegramAuditService.js';
 
 interface TelegramInlineButton {
   text: string;
   callback_data: string;
+}
+
+interface SentMessageRef {
+  chatId: string;
+  messageId: number;
+  baseText: string;
 }
 
 interface TelegramUpdate {
@@ -44,6 +55,8 @@ export interface TelegramUserRow {
   role: 'readonly' | 'write';
   is_admin: number;
   active_project_id: string | null;
+  notifications_enabled: number;
+  mute_all: number;
   created_at: string;
   updated_at: string;
 }
@@ -72,7 +85,10 @@ export interface TelegramDashboardState {
 
 type PendingInputMode =
   | { kind: 'refine_topic'; projectId: string }
-  | { kind: 'council_followup'; councilId: string; projectId: string };
+  | { kind: 'council_note'; councilId: string; projectId: string }
+  | { kind: 'council_rerefine'; councilId: string; projectId: string }
+  | { kind: 'reject_approval'; approvalId: string; projectId: string }
+  | { kind: 'reject_request'; requestId: string; projectId: string };
 
 const SETTING_ENABLED = 'telegram_enabled';
 const SETTING_BOT_TOKEN = 'telegram_bot_token';
@@ -119,6 +135,19 @@ function maskToken(token: string): string {
   return `${token.slice(0, 6)}••••••${token.slice(-4)}`;
 }
 
+function userDisplayName(u: {
+  first_name?: string | null;
+  last_name?: string | null;
+  username?: string | null;
+  chat_id: string;
+}): string {
+  const full = [u.first_name, u.last_name].filter(Boolean).join(' ').trim();
+  if (full && u.username) return `${full} (@${u.username})`;
+  if (full) return full;
+  if (u.username) return `@${u.username}`;
+  return `Chat ${u.chat_id}`;
+}
+
 function splitTelegramText(text: string, maxLen = 3900): string[] {
   if (text.length <= maxLen) return [text];
   const chunks: string[] = [];
@@ -137,7 +166,7 @@ function canWriteProject(role: EffectiveProjectRole): boolean {
   return role === 'system_admin' || role === 'project_admin' || role === 'write';
 }
 
-function canApproveProject(role: EffectiveProjectRole): boolean {
+function isProjectExecutive(role: EffectiveProjectRole): boolean {
   return role === 'system_admin' || role === 'project_admin';
 }
 
@@ -146,9 +175,9 @@ function roleLabelFa(role: EffectiveProjectRole): string {
     case 'system_admin':
       return 'ادمین اصلی سیستم (دسترسی کامل)';
     case 'project_admin':
-      return 'ادمین پروژه (Write + تایید انسانی)';
+      return 'ادمین پروژه (اجرایی + تایید انسانی)';
     case 'write':
-      return 'دسترسی Write (کنترل و ریفاین)';
+      return 'دسترسی Write (درخواست + نوت‌گذاری)';
     case 'readonly':
       return 'فقط خواندنی (Read-Only)';
     default:
@@ -198,7 +227,11 @@ export class TelegramBotService {
   private lastUpdateId = 0;
   private eventListener: ((evt: LiveEvent) => void) | null = null;
   private readonly pendingInputByChat = new Map<string, PendingInputMode>();
-  private readonly pendingCouncilReports = new Map<string, string>(); // councilId -> chatId
+  private readonly pendingCouncilTargets = new Map<
+    string,
+    { projectId: string; requesterChatId?: string }
+  >();
+  private readonly approvalMessageRefs = new Map<string, SentMessageRef[]>();
 
   isConfigured(): boolean {
     return Boolean(this.enabled && this.botToken);
@@ -417,9 +450,10 @@ export class TelegramBotService {
     let nextIsAdmin = input.isAdmin !== undefined ? (input.isAdmin ? 1 : 0) : existing.is_admin;
 
     if (input.isAdmin === true) {
-      await query(`UPDATE telegram_users SET is_admin = 0, updated_at = NOW() WHERE chat_id != $1`, [
-        chatId,
-      ]);
+      await query(
+        `UPDATE telegram_users SET is_admin = 0, mute_all = 0, updated_at = NOW() WHERE chat_id != $1`,
+        [chatId],
+      );
       nextIsAdmin = 1;
       nextStatus = 'approved';
       nextRole = 'write';
@@ -446,7 +480,7 @@ export class TelegramBotService {
       if (existing.status !== 'approved' && updated.status === 'approved') {
         const msg = updated.is_admin
           ? '✅ عضویت شما در Beethoven تایید شد!\nنقش: ★ ادمین اصلی سیستم (دسترسی کامل به همه پروژه‌ها)\n\nبرای شروع /menu را بزنید.'
-          : '✅ عضویت شما در Beethoven تایید شد!\nادمین می‌تواند از تنظیمات هر پروژه دسترسی شما (Read-Only / Write / Project Admin) را تعیین کند.\n\nبرای شروع /menu را بزنید.';
+          : '✅ عضویت شما در Beethoven تایید شد!\nادمین می‌تواند از تنظیمات هر پروژه دسترسی شما (Read-Only / Write / Project Admin) را تعیین کند.\nاعلان‌های عمومی شما به‌صورت پیش‌فرض خاموش است و هر زمان از منو می‌توانید روشن کنید.\n\nبرای شروع /menu را بزنید.';
         await this.sendMessage(chatId, msg).catch(() => {});
       } else if (updated.status === 'approved' && existing.is_admin !== updated.is_admin) {
         await this.sendMessage(
@@ -568,7 +602,16 @@ export class TelegramBotService {
 
   private async getAccessibleProjects(
     user: TelegramUserRow,
-  ): Promise<Array<{ id: string; name: string; status: string; dev_branch: string; current_milestone: string | null; access: EffectiveProjectRole }>> {
+  ): Promise<
+    Array<{
+      id: string;
+      name: string;
+      status: string;
+      dev_branch: string;
+      current_milestone: string | null;
+      access: EffectiveProjectRole;
+    }>
+  > {
     if (user.status !== 'approved') return [];
     if (user.is_admin === 1) {
       const res = await query<any>(
@@ -600,6 +643,28 @@ export class TelegramBotService {
       (user.active_project_id && accessible.find((p) => p.id === user.active_project_id)) ||
       accessible[0];
     return { project: chosen, access: chosen.access };
+  }
+
+  /**
+   * Returns executives (Project Admins + System Admin) who should receive
+   * Human Approvals and Write-User Approval Requests for a project.
+   * - Project Admins ALWAYS receive them (cannot mute approvals).
+   * - Primary System Admin receives them UNLESS they enabled `mute_all = 1`.
+   */
+  private async getProjectExecutiveRecipients(projectId: string): Promise<TelegramUserRow[]> {
+    const res = await query<TelegramUserRow>(
+      `SELECT DISTINCT u.*
+       FROM telegram_users u
+       LEFT JOIN telegram_project_permissions p
+         ON p.chat_id = u.chat_id AND p.project_id = $1
+       WHERE u.status = 'approved'
+         AND (
+           (u.is_admin = 1 AND COALESCE(u.mute_all, 0) = 0)
+           OR p.role = 'project_admin'
+         )`,
+      [projectId],
+    );
+    return res.rows;
   }
 
   // --- Telegram Bot API helpers ---
@@ -634,10 +699,10 @@ export class TelegramBotService {
         { command: 'menu', description: 'منوی اصلی کنترل Beethoven' },
         { command: 'status', description: 'وضعیت مایلستون، تسک‌ها و سهمیه ایجنت‌ها' },
         { command: 'approvals', description: 'تاییدهای انسانی منتظر' },
-        { command: 'pause', description: 'متوقف کردن پروژه فعال' },
-        { command: 'resume', description: 'ادامه دادن پروژه فعال' },
-        { command: 'refine', description: 'شروع ریفاین و تحقیق خودکار (شورا)' },
-        { command: 'notify', description: 'روشن/خاموش کردن اعلان‌های عمومی (ادمین)' },
+        { command: 'pause', description: 'توقف پروژه (یا ارسال درخواست توقف)' },
+        { command: 'resume', description: 'ادامه پروژه (یا ارسال درخواست ادامه)' },
+        { command: 'refine', description: 'ریفاین خودکار / درخواست ریفاین' },
+        { command: 'notify', description: 'روشن/خاموش کردن اعلان‌های شخصی' },
       ],
     });
   }
@@ -646,11 +711,12 @@ export class TelegramBotService {
     chatId: string | number,
     text: string,
     buttons?: TelegramInlineButton[][],
-  ): Promise<void> {
+  ): Promise<number | null> {
     const chunks = splitTelegramText(text);
+    let lastMsgId: number | null = null;
     for (let i = 0; i < chunks.length; i++) {
       const isLast = i === chunks.length - 1;
-      await this.apiCall('sendMessage', {
+      const sent = await this.apiCall<{ message_id: number }>('sendMessage', {
         chat_id: String(chatId),
         text: chunks[i],
         disable_web_page_preview: true,
@@ -658,9 +724,17 @@ export class TelegramBotService {
           ? { reply_markup: { inline_keyboard: buttons } }
           : {}),
       });
+      if (sent?.message_id) lastMsgId = sent.message_id;
     }
+    return lastMsgId;
   }
 
+  /**
+   * Sends general project notifications ONLY to approved users who:
+   * - have access to `projectId` (or are System Admin)
+   * - have their personal `notifications_enabled = 1`
+   * - do NOT have `mute_all = 1`
+   */
   async broadcastProjectNotification(
     projectId: string | null | undefined,
     text: string,
@@ -673,39 +747,33 @@ export class TelegramBotService {
            FROM telegram_users u
            LEFT JOIN telegram_project_permissions p
              ON p.chat_id = u.chat_id AND p.project_id = $1
-           WHERE u.status = 'approved' AND (u.is_admin = 1 OR p.chat_id IS NOT NULL)`,
+           WHERE u.status = 'approved'
+             AND COALESCE(u.notifications_enabled, 0) = 1
+             AND COALESCE(u.mute_all, 0) = 0
+             AND (u.is_admin = 1 OR p.chat_id IS NOT NULL)`,
           [projectId],
         )
       : await query<{ chat_id: string }>(
-          `SELECT chat_id FROM telegram_users WHERE status = 'approved'`,
+          `SELECT chat_id FROM telegram_users
+           WHERE status = 'approved'
+             AND COALESCE(notifications_enabled, 0) = 1
+             AND COALESCE(mute_all, 0) = 0`,
         );
 
     for (const row of res.rows) {
       await this.sendMessage(row.chat_id, text, buttons).catch((err) => {
-        logger.warn({ err, chatId: row.chat_id }, 'Failed to send Telegram broadcast message');
+        logger.warn({ err, chatId: row.chat_id }, 'Failed to send Telegram notification');
       });
     }
   }
 
-  private async broadcastApprovalToProjectAdmins(
-    projectId: string,
-    text: string,
-    buttons: TelegramInlineButton[][],
-  ): Promise<void> {
-    if (!this.isConfigured()) return;
-    const res = await query<{ chat_id: string }>(
-      `SELECT DISTINCT u.chat_id
-       FROM telegram_users u
-       LEFT JOIN telegram_project_permissions p
-         ON p.chat_id = u.chat_id AND p.project_id = $1
-       WHERE u.status = 'approved' AND (u.is_admin = 1 OR p.role = 'project_admin')`,
-      [projectId],
-    );
-
-    for (const row of res.rows) {
-      await this.sendMessage(row.chat_id, text, buttons).catch((err) => {
-        logger.warn({ err, chatId: row.chat_id }, 'Failed to send Telegram approval card');
-      });
+  private async lockAllSentCards(refs: SentMessageRef[], statusFooter: string): Promise<void> {
+    for (const ref of refs) {
+      await this.apiCall('editMessageText', {
+        chat_id: ref.chatId,
+        message_id: ref.messageId,
+        text: `${ref.baseText}\n\n${statusFooter}`.slice(0, 4000),
+      }).catch(() => {});
     }
   }
 
@@ -765,19 +833,25 @@ export class TelegramBotService {
     if (evt.type === 'project.updated' && evt.payload?.councilId) {
       const councilId = String(evt.payload.councilId);
       const status = String(evt.payload.councilStatus || '');
-      const chatId = this.pendingCouncilReports.get(councilId);
-      if (!chatId) return;
+      const target = this.pendingCouncilTargets.get(councilId);
+      if (!target) return;
 
       if (status === 'awaiting_user') {
-        this.pendingCouncilReports.delete(councilId);
-        await this.sendCouncilReport(chatId, councilId);
+        this.pendingCouncilTargets.delete(councilId);
+        await this.deliverCouncilReport(councilId, target.projectId, target.requesterChatId);
       } else if (status === 'failed') {
-        this.pendingCouncilReports.delete(councilId);
+        this.pendingCouncilTargets.delete(councilId);
         const detail = await councilService.getSessionDetail(councilId);
-        await this.sendMessage(
-          chatId,
-          `❌ ریفاین خودکار (شورا) با خطا مواجه شد:\n${detail?.session.last_error || 'خطای نامشخص'}`,
-        );
+        const errText = `❌ ریفاین خودکار (شورا) با خطا مواجه شد:\n${detail?.session.last_error || 'خطای نامشخص'}`;
+        if (target.requesterChatId) {
+          await this.sendMessage(target.requesterChatId, errText).catch(() => {});
+        }
+        const execs = await this.getProjectExecutiveRecipients(target.projectId);
+        for (const ex of execs) {
+          if (ex.chat_id !== target.requesterChatId) {
+            await this.sendMessage(ex.chat_id, errText).catch(() => {});
+          }
+        }
       }
     }
   }
@@ -798,7 +872,7 @@ export class TelegramBotService {
     const a = res.rows[0];
     if (!a || a.status !== 'pending') return;
 
-    const lines = [
+    const text = [
       `🛑 تایید انسانی لازم است (Human Approval)`,
       `📁 پروژه: ${a.project_name}`,
       ...(a.task_key ? [`📌 تسک: ${a.task_key} — ${a.task_title || ''}`] : []),
@@ -806,48 +880,103 @@ export class TelegramBotService {
       `📝 عنوان: ${a.title}`,
       '',
       String(a.description || '').slice(0, 1800),
-    ];
+    ].join('\n');
 
     const buttons: TelegramInlineButton[][] = [
       [
         { text: '✅ تایید و ادامه کار', callback_data: `apr:ok:${a.id}` },
-        { text: '❌ رد کردن', callback_data: `apr:no:${a.id}` },
+        { text: '❌ رد کردن (با دلیل)', callback_data: `apr:no:${a.id}` },
       ],
     ];
 
     if (targetChatId) {
-      await this.sendMessage(targetChatId, lines.join('\n'), canApprove ? buttons : undefined);
-    } else {
-      await this.broadcastApprovalToProjectAdmins(a.project_id, lines.join('\n'), buttons);
+      const msgId = await this.sendMessage(targetChatId, text, canApprove ? buttons : undefined);
+      if (canApprove && msgId) {
+        const list = this.approvalMessageRefs.get(approvalId) || [];
+        list.push({ chatId: targetChatId, messageId: msgId, baseText: text });
+        this.approvalMessageRefs.set(approvalId, list);
+      }
+      return;
+    }
+
+    const recipients = await this.getProjectExecutiveRecipients(a.project_id);
+    const refs: SentMessageRef[] = [];
+    for (const u of recipients) {
+      const msgId = await this.sendMessage(u.chat_id, text, buttons).catch(() => null);
+      if (msgId) refs.push({ chatId: u.chat_id, messageId: msgId, baseText: text });
+    }
+    if (refs.length > 0) {
+      this.approvalMessageRefs.set(approvalId, refs);
     }
   }
 
-  private async sendCouncilReport(chatId: string, councilId: string): Promise<void> {
+  private async deliverCouncilReport(
+    councilId: string,
+    projectId: string,
+    requesterChatId?: string,
+  ): Promise<void> {
     const detail = await councilService.getSessionDetail(councilId);
     if (!detail) return;
     const { session } = detail;
+    const notes = await listCouncilNotes(councilId);
 
-    const header = [
-      `🏛 گزارش ریفاین خودکار آماده شد!`,
+    const notesSection =
+      notes.length > 0
+        ? [
+            '',
+            '━━━━━━━━━━━━━━━━━━━━',
+            `📌 نوت‌های ثبت‌شده (${notes.length}):`,
+            ...notes.map((n) => `• ${n.author_name} (${n.author_role}): ${n.note_text}`),
+          ].join('\n')
+        : '';
+
+    const body = [
+      `🏛 گزارش ریفاین خودکار (صورتجلسه) آماده شد!`,
       `📌 موضوع: ${session.title}`,
       `🔄 راند: ${session.current_round}`,
       `━━━━━━━━━━━━━━━━━━━━`,
       '',
       session.minutes_markdown || '(گزارشی تولید نشد)',
+      notesSection,
     ].join('\n');
 
-    const buttons: TelegramInlineButton[][] = [
+    const execButtons: TelegramInlineButton[][] = [
       [
-        { text: '📝 تولید/آپدیت داکیومنت‌ها', callback_data: `cnc:docs:${councilId}` },
+        { text: '📄 تایید و تولید داکیومنت‌ها', callback_data: `cnc:docs:${councilId}` },
         { text: '🗺 سینک با Roadmap', callback_data: `cnc:roadmap:${councilId}` },
       ],
       [
-        { text: '💬 ارسال فیدبک (راند بعدی)', callback_data: `cnc:follow:${councilId}` },
+        { text: '🔄 ادامه / ری-ریفاین (با نوت‌ها)', callback_data: `cnc:reref:${councilId}` },
+        { text: '📝 افزودن نوت', callback_data: `cnc:note:${councilId}` },
+      ],
+      [
+        { text: `📌 مشاهده نوت‌ها (${notes.length})`, callback_data: `cnc:notes:${councilId}` },
         { text: '🏠 منوی اصلی', callback_data: 'menu:home' },
       ],
     ];
 
-    await this.sendMessage(chatId, header, buttons);
+    const writeButtons: TelegramInlineButton[][] = [
+      [
+        { text: '📝 افزودن نوت روی صورتجلسه', callback_data: `cnc:note:${councilId}` },
+        { text: `📌 مشاهده نوت‌ها (${notes.length})`, callback_data: `cnc:notes:${councilId}` },
+      ],
+      [{ text: '🏠 منوی اصلی', callback_data: 'menu:home' }],
+    ];
+
+    const sentChats = new Set<string>();
+    const execs = await this.getProjectExecutiveRecipients(projectId);
+    for (const ex of execs) {
+      sentChats.add(ex.chat_id);
+      await this.sendMessage(ex.chat_id, body, execButtons).catch(() => {});
+    }
+
+    if (requesterChatId && !sentChats.has(requesterChatId)) {
+      await this.sendMessage(
+        requesterChatId,
+        `${body}\n\nℹ️ شما می‌توانید روی این صورتجلسه نوت بگذارید؛ تصمیم نهایی (تولید داکیومنت / ادامه ریفاین) توسط ادمین پروژه انجام می‌شود.`,
+        writeButtons,
+      ).catch(() => {});
+    }
   }
 
   private async handlePairingRequest(
@@ -878,8 +1007,9 @@ export class TelegramBotService {
       );
     } else {
       await query(
-        `INSERT INTO telegram_users (chat_id, username, first_name, last_name, status, role, is_admin)
-         VALUES ($1, $2, $3, $4, 'pending', 'readonly', 0)`,
+        `INSERT INTO telegram_users
+           (chat_id, username, first_name, last_name, status, role, is_admin, notifications_enabled, mute_all)
+         VALUES ($1, $2, $3, $4, 'pending', 'readonly', 0, 0, 0)`,
         [chatId, from?.username ?? null, from?.first_name ?? null, from?.last_name ?? null],
       );
     }
@@ -938,24 +1068,13 @@ export class TelegramBotService {
       ).catch(() => {});
     }
 
-    // Pending interactive text input (Auto-Refine topic / follow-up)
+    // Handle pending interactive text input
     if (!text.startsWith('/')) {
       const pending = this.pendingInputByChat.get(chatId);
       if (pending) {
         this.pendingInputByChat.delete(chatId);
-        const role = await this.getUserProjectRole(user, pending.projectId);
-        if (!canWriteProject(role)) {
-          await this.sendWriteDenied(chatId);
-          return;
-        }
-        if (pending.kind === 'refine_topic') {
-          await this.startAutoRefine(chatId, pending.projectId, text);
-          return;
-        }
-        if (pending.kind === 'council_followup') {
-          await this.startCouncilFollowup(chatId, pending.councilId, text);
-          return;
-        }
+        await this.handlePendingTextInput(chatId, user, pending, text);
+        return;
       }
     }
 
@@ -971,17 +1090,13 @@ export class TelegramBotService {
         await this.sendPendingApprovals(chatId, user);
         break;
       case '/pause':
-        await this.handlePauseResume(chatId, user, 'pause');
+        await this.handlePauseResumeAction(chatId, user, 'pause');
         break;
       case '/resume':
-        await this.handlePauseResume(chatId, user, 'resume');
+        await this.handlePauseResumeAction(chatId, user, 'resume');
         break;
       case '/notify':
-        if (user.is_admin !== 1) {
-          await this.sendMessage(chatId, '🔒 فقط ادمین اصلی سیستم می‌تواند تنظیمات اعلان‌های سراسری را تغییر دهد.');
-          return;
-        }
-        await this.handleToggleNotifications(chatId);
+        await this.handleTogglePersonalNotifications(chatId, user);
         break;
       case '/refine': {
         const active = await this.getActiveProjectForUser(user);
@@ -994,15 +1109,90 @@ export class TelegramBotService {
           return;
         }
         if (arg) {
-          await this.startAutoRefine(chatId, active.project.id, arg);
+          await this.handleRefineSubmission(chatId, user, active.project.id, active.access, arg);
         } else {
-          await this.promptForRefineTopic(chatId, active.project);
+          await this.promptForRefineTopic(chatId, active.project, active.access);
         }
         break;
       }
       default:
         await this.sendMainMenu(chatId, user);
         break;
+    }
+  }
+
+  private async handlePendingTextInput(
+    chatId: string,
+    user: TelegramUserRow,
+    pending: PendingInputMode,
+    text: string,
+  ): Promise<void> {
+    const role = await this.getUserProjectRole(user, pending.projectId);
+
+    if (pending.kind === 'refine_topic') {
+      if (!canWriteProject(role)) {
+        await this.sendWriteDenied(chatId);
+        return;
+      }
+      await this.handleRefineSubmission(chatId, user, pending.projectId, role, text);
+      return;
+    }
+
+    if (pending.kind === 'council_note') {
+      if (!canWriteProject(role)) {
+        await this.sendWriteDenied(chatId);
+        return;
+      }
+      await addCouncilNote({
+        councilId: pending.councilId,
+        projectId: pending.projectId,
+        authorChatId: chatId,
+        authorName: userDisplayName(user),
+        authorRole: role || 'write',
+        noteText: text,
+      });
+      await this.sendMessage(
+        chatId,
+        '📝 نوت شما با موفقیت روی صورتجلسه و در Audit Log ثبت شد و به ادمین پروژه اطلاع داده شد.',
+        [[{ text: '🏠 منوی اصلی', callback_data: 'menu:home' }]],
+      );
+      // Notify project executives with the note
+      const execs = await this.getProjectExecutiveRecipients(pending.projectId);
+      for (const ex of execs) {
+        if (ex.chat_id === chatId) continue;
+        await this.sendMessage(
+          ex.chat_id,
+          `📝 نوت جدید روی صورتجلسه از ${userDisplayName(user)} (${role}):\n\n"${text}"`,
+          [
+            [
+              { text: '🔄 ری-ریفاین با نوت‌ها', callback_data: `cnc:reref:${pending.councilId}` },
+              { text: '📄 تولید داکیومنت', callback_data: `cnc:docs:${pending.councilId}` },
+            ],
+          ],
+        ).catch(() => {});
+      }
+      return;
+    }
+
+    if (pending.kind === 'council_rerefine') {
+      if (!isProjectExecutive(role)) {
+        await this.sendMessage(
+          chatId,
+          '🔒 فقط ادمین پروژه یا ادمین سیستم می‌تواند راند بعدی ریفاین را اجرا کند.',
+        );
+        return;
+      }
+      await this.executeCouncilReRefine(chatId, user, pending.councilId, pending.projectId, role!, text);
+      return;
+    }
+
+    if (pending.kind === 'reject_approval') {
+      await this.finalizeHumanApproval(chatId, user, pending.approvalId, 'rejected', text);
+      return;
+    }
+
+    if (pending.kind === 'reject_request') {
+      await this.finalizeWriteRequest(chatId, user, pending.requestId, 'rejected', text);
     }
   }
 
@@ -1018,6 +1208,265 @@ export class TelegramBotService {
       chatId,
       '🔒 دسترسی شما روی این پروژه Read-Only است. برای انجام این عملیات نیاز به دسترسی Write یا Project Admin دارید.',
     );
+  }
+
+  // --- Write Request Creation & Resolution (First-Decision Lock + Audit) ---
+
+  private async createWriteApprovalRequest(params: {
+    projectId: string;
+    requestType: 'refine_start' | 'pause_project' | 'resume_project';
+    requester: TelegramUserRow;
+    requesterRole: EffectiveProjectRole;
+    payload?: Record<string, unknown>;
+    summaryText: string;
+  }): Promise<void> {
+    const id = crypto.randomUUID();
+    const requesterName = userDisplayName(params.requester);
+    const pRes = await query<{ name: string }>(`SELECT name FROM projects WHERE id = $1`, [
+      params.projectId,
+    ]);
+    const projectName = pRes.rows[0]?.name || params.projectId;
+
+    await query(
+      `INSERT INTO telegram_requests
+         (id, project_id, request_type, requester_chat_id, requester_name, payload, status)
+       VALUES ($1, $2, $3, $4, $5, $6, 'pending')`,
+      [
+        id,
+        params.projectId,
+        params.requestType,
+        params.requester.chat_id,
+        requesterName,
+        JSON.stringify(params.payload ?? {}),
+      ],
+    );
+
+    const actionType =
+      params.requestType === 'refine_start'
+        ? 'refine_request'
+        : params.requestType === 'pause_project'
+          ? 'pause_request'
+          : 'resume_request';
+
+    await recordTelegramAudit({
+      projectId: params.projectId,
+      actorChatId: params.requester.chat_id,
+      actorName: requesterName,
+      actorRole: params.requesterRole || 'write',
+      actionType,
+      targetId: id,
+      decision: 'requested',
+      content: params.summaryText,
+    });
+
+    const titleMap = {
+      refine_start: '🏛 درخواست شروع ریفاین خودکار (شورا)',
+      pause_project: '⏸ درخواست توقف پروژه (Pause)',
+      resume_project: '▶️ درخواست ادامه پروژه (Resume)',
+    };
+
+    const cardText = [
+      titleMap[params.requestType],
+      `📁 پروژه: ${projectName}`,
+      `👤 درخواست‌دهنده: ${requesterName} (Write)`,
+      ...(params.summaryText ? ['', `📝 جزئیات:\n${params.summaryText}`] : []),
+    ].join('\n');
+
+    const buttons: TelegramInlineButton[][] = [
+      [
+        { text: '✅ تایید و اجرا', callback_data: `req:ok:${id}` },
+        { text: '❌ رد کردن (با دلیل)', callback_data: `req:no:${id}` },
+      ],
+    ];
+
+    const execs = await this.getProjectExecutiveRecipients(params.projectId);
+    const sentRefs: SentMessageRef[] = [];
+    for (const ex of execs) {
+      const msgId = await this.sendMessage(ex.chat_id, cardText, buttons).catch(() => null);
+      if (msgId) sentRefs.push({ chatId: ex.chat_id, messageId: msgId, baseText: cardText });
+    }
+
+    if (sentRefs.length > 0) {
+      await query(`UPDATE telegram_requests SET telegram_messages = $1 WHERE id = $2`, [
+        JSON.stringify(sentRefs),
+        id,
+      ]);
+    }
+
+    await this.sendMessage(
+      params.requester.chat_id,
+      `⏳ درخواست شما برای ادمین پروژه «${projectName}» ارسال شد و در Audit Log ثبت گردید. به محض تایید یا رد، نتیجه به شما اطلاع داده می‌شود.`,
+      [[{ text: '🏠 منوی اصلی', callback_data: 'menu:home' }]],
+    );
+  }
+
+  private async finalizeWriteRequest(
+    actorChatId: string,
+    actor: TelegramUserRow,
+    requestId: string,
+    decision: 'approved' | 'rejected',
+    reason?: string,
+  ): Promise<string> {
+    const res = await query<any>(`SELECT * FROM telegram_requests WHERE id = $1`, [requestId]);
+    const req = res.rows[0];
+    if (!req) return 'درخواست پیدا نشد';
+
+    const role = await this.getUserProjectRole(actor, req.project_id);
+    if (!isProjectExecutive(role)) {
+      return '🔒 فقط ادمین پروژه یا ادمین سیستم می‌تواند تصمیم بگیرد';
+    }
+
+    if (req.status !== 'pending') {
+      return `این درخواست قبلاً توسط ${req.resolved_by_name || 'ادمین'} تصمیم‌گیری شده است.`;
+    }
+
+    const actorName = userDisplayName(actor);
+    const upd = await query(
+      `UPDATE telegram_requests
+       SET status = $1, resolved_by_chat_id = $2, resolved_by_name = $3,
+           resolved_by_role = $4, decision_reason = $5, resolved_at = NOW()
+       WHERE id = $6 AND status = 'pending'`,
+      [decision, actorChatId, actorName, role, reason || null, requestId],
+    );
+    if ((upd.rowCount ?? 0) === 0) {
+      return 'این درخواست هم‌زمان توسط ادمین دیگری تصمیم‌گیری شد.';
+    }
+
+    const actionType =
+      req.request_type === 'refine_start'
+        ? 'refine_decision'
+        : req.request_type === 'pause_project'
+          ? 'pause_decision'
+          : 'resume_decision';
+
+    const payload =
+      typeof req.payload === 'string'
+        ? (() => {
+            try {
+              return JSON.parse(req.payload);
+            } catch {
+              return {};
+            }
+          })()
+        : (req.payload ?? {});
+
+    await recordTelegramAudit({
+      projectId: req.project_id,
+      actorChatId,
+      actorName,
+      actorRole: role!,
+      actionType,
+      targetId: requestId,
+      decision,
+      content: reason || payload.topic || '',
+      metadata: { requesterName: req.requester_name, requestType: req.request_type },
+    });
+
+    // Lock all admins' cards (First-Decision Lock)
+    let refs: SentMessageRef[] = [];
+    try {
+      refs = JSON.parse(req.telegram_messages || '[]');
+    } catch {
+      refs = [];
+    }
+    const footer =
+      decision === 'approved'
+        ? `✅ تایید شد توسط ${actorName} (${role})`
+        : `❌ رد شد توسط ${actorName} (${role})${reason ? `\nدلیل: ${reason}` : ''}`;
+    await this.lockAllSentCards(refs, footer);
+
+    // Execute approved action or notify requester on rejection
+    if (decision === 'rejected') {
+      await this.sendMessage(
+        req.requester_chat_id,
+        `❌ درخواست شما توسط ${actorName} رد شد.${reason ? `\n📝 دلیل: ${reason}` : ''}`,
+      ).catch(() => {});
+      return '❌ رد شد';
+    }
+
+    if (req.request_type === 'pause_project' && this.engine) {
+      await this.engine.pauseProject(req.project_id);
+      await this.sendMessage(
+        req.requester_chat_id,
+        `✅ درخواست توقف پروژه توسط ${actorName} تایید و اجرا شد (PAUSED).`,
+      ).catch(() => {});
+    } else if (req.request_type === 'resume_project' && this.engine) {
+      await this.engine.resumeProject(req.project_id);
+      await this.sendMessage(
+        req.requester_chat_id,
+        `✅ درخواست ادامه پروژه توسط ${actorName} تایید و اجرا شد (ACTIVE).`,
+      ).catch(() => {});
+    } else if (req.request_type === 'refine_start') {
+      const topic = String(payload.topic || 'Refinement');
+      const session = await councilService.createAndStartSession({
+        projectId: req.project_id,
+        topic,
+        selectedRoles: ['mastermind', 'product_manager', 'cto_architect', 'qa_security'],
+      });
+      await query(`UPDATE telegram_requests SET council_id = $1 WHERE id = $2`, [
+        session.id,
+        requestId,
+      ]);
+      this.pendingCouncilTargets.set(session.id, {
+        projectId: req.project_id,
+        requesterChatId: req.requester_chat_id,
+      });
+      await this.sendMessage(
+        req.requester_chat_id,
+        `✅ درخواست ریفاین شما توسط ${actorName} تایید شد!\n🏛 شورا روی موضوع «${session.title}» شروع به کار کرد و گزارش به محض آماده شدن ارسال می‌شود.`,
+      ).catch(() => {});
+    }
+
+    return '✅ تایید و اجرا شد';
+  }
+
+  private async finalizeHumanApproval(
+    actorChatId: string,
+    actor: TelegramUserRow,
+    approvalId: string,
+    decision: 'approved' | 'rejected',
+    reason?: string,
+  ): Promise<string> {
+    if (!this.engine) return 'خطای داخلی';
+    const aprRes = await query<{ project_id: string; status: string; title: string }>(
+      `SELECT project_id, status, title FROM human_approvals WHERE id = $1`,
+      [approvalId],
+    );
+    const apr = aprRes.rows[0];
+    if (!apr) return 'درخواست تایید پیدا نشد';
+    if (apr.status !== 'pending') return 'این مورد قبلاً تصمیم‌گیری شده است.';
+
+    const role = await this.getUserProjectRole(actor, apr.project_id);
+    if (!isProjectExecutive(role)) {
+      return '🔒 فقط ادمین سیستم یا ادمین این پروژه می‌تواند تایید انسانی انجام دهد';
+    }
+
+    const actorName = userDisplayName(actor);
+    const note = reason
+      ? `Resolved via Telegram by ${actorName} (${role}): ${reason}`
+      : `Resolved via Telegram by ${actorName} (${role})`;
+
+    await this.engine.resolveApproval(approvalId, decision, note);
+    await recordTelegramAudit({
+      projectId: apr.project_id,
+      actorChatId,
+      actorName,
+      actorRole: role!,
+      actionType: 'human_approval',
+      targetId: approvalId,
+      decision,
+      content: reason || apr.title,
+    });
+
+    const refs = this.approvalMessageRefs.get(approvalId) || [];
+    this.approvalMessageRefs.delete(approvalId);
+    const footer =
+      decision === 'approved'
+        ? `✅ تایید شد توسط ${actorName} (${role}) — کار ادامه پیدا کرد.`
+        : `❌ رد شد توسط ${actorName} (${role})${reason ? `\nدلیل: ${reason}` : ''}`;
+    await this.lockAllSentCards(refs, footer);
+
+    return decision === 'approved' ? '✅ تایید شد' : '❌ رد شد';
   }
 
   private async handleCallback(cb: NonNullable<TelegramUpdate['callback_query']>): Promise<void> {
@@ -1079,24 +1528,36 @@ export class TelegramBotService {
       return;
     }
     if (data === 'menu:toggle_notify') {
+      const next = user.notifications_enabled === 1 ? 0 : 1;
+      await query(`UPDATE telegram_users SET notifications_enabled = $1 WHERE chat_id = $2`, [
+        next,
+        chatId,
+      ]);
+      user.notifications_enabled = next;
+      await answer(next === 1 ? 'اعلان‌های شخصی روشن شد 🔔' : 'اعلان‌های شخصی خاموش شد 🔕');
+      await this.sendMainMenu(chatId, user);
+      return;
+    }
+    if (data === 'menu:toggle_mute_all') {
       if (user.is_admin !== 1) {
-        await answer('🔒 فقط ادمین اصلی سیستم');
+        await answer('🔒 فقط ادمین اصلی سیستم می‌تواند همه پروژه ها را کامل ساکت کند');
         return;
       }
-      const next = !(await isTelegramNotificationsEnabled());
-      await setTelegramNotificationsEnabled(next);
-      await answer(next ? 'اعلان‌ها روشن شد 🔔' : 'اعلان‌ها خاموش شد 🔕');
+      const next = user.mute_all === 1 ? 0 : 1;
+      await query(`UPDATE telegram_users SET mute_all = $1 WHERE chat_id = $2`, [next, chatId]);
+      user.mute_all = next;
+      await answer(next === 1 ? '🔇 حالت سکوت کامل فعال شد' : '🔊 حالت سکوت کامل غیرفعال شد');
       await this.sendMainMenu(chatId, user);
       return;
     }
     if (data === 'menu:pause') {
       await answer();
-      await this.handlePauseResume(chatId, user, 'pause');
+      await this.handlePauseResumeAction(chatId, user, 'pause');
       return;
     }
     if (data === 'menu:resume') {
       await answer();
-      await this.handlePauseResume(chatId, user, 'resume');
+      await this.handlePauseResumeAction(chatId, user, 'resume');
       return;
     }
     if (data === 'menu:refine') {
@@ -1106,57 +1567,113 @@ export class TelegramBotService {
         return;
       }
       await answer();
-      await this.promptForRefineTopic(chatId, active.project);
+      await this.promptForRefineTopic(chatId, active.project, active.access);
       return;
     }
 
-    // Approval actions: ONLY System Admin or Project Admin for that approval's project!
+    // Human Approval callbacks: apr:ok:<id> | apr:no:<id> | apr:no_now:<id>
     if (data.startsWith('apr:')) {
       const [, action, approvalId] = data.split(':');
-      if (!this.engine || !approvalId) {
-        await answer('خطای داخلی');
-        return;
-      }
-      const aprRes = await query<{ project_id: string }>(
-        `SELECT project_id FROM human_approvals WHERE id = $1`,
-        [approvalId],
-      );
-      const projectId = aprRes.rows[0]?.project_id;
-      if (!projectId) {
-        await answer('درخواست تایید پیدا نشد');
-        return;
-      }
-      const role = await this.getUserProjectRole(user, projectId);
-      if (!canApproveProject(role)) {
-        await answer('🔒 فقط ادمین سیستم یا ادمین این پروژه می‌تواند تایید انسانی انجام دهد');
-        return;
-      }
+      if (!approvalId) return;
 
-      const decision = action === 'ok' ? 'approved' : 'rejected';
-      try {
-        const actor = user.username ? `@${user.username}` : user.first_name || chatId;
-        await this.engine.resolveApproval(approvalId, decision, `Resolved via Telegram by ${actor}`);
-        await answer(decision === 'approved' ? '✅ تایید شد' : '❌ رد شد');
-        if (cb.message?.message_id) {
-          const orig = cb.message.text || '';
-          const statusLine =
-            decision === 'approved'
-              ? `\n\n✅ تایید شد توسط ${actor} — کار ادامه پیدا کرد.`
-              : `\n\n❌ رد شد توسط ${actor}.`;
-          await this.apiCall('editMessageText', {
-            chat_id: chatId,
-            message_id: cb.message.message_id,
-            text: `${orig}${statusLine}`.slice(0, 4000),
-          }).catch(() => {});
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        await answer(msg.slice(0, 180));
+      if (action === 'ok') {
+        const resMsg = await this.finalizeHumanApproval(chatId, user, approvalId, 'approved');
+        await answer(resMsg);
+        return;
       }
-      return;
+      if (action === 'no_now') {
+        this.pendingInputByChat.delete(chatId);
+        const resMsg = await this.finalizeHumanApproval(chatId, user, approvalId, 'rejected');
+        await answer(resMsg);
+        return;
+      }
+      if (action === 'no') {
+        const aprRes = await query<{ project_id: string; status: string }>(
+          `SELECT project_id, status FROM human_approvals WHERE id = $1`,
+          [approvalId],
+        );
+        const apr = aprRes.rows[0];
+        if (!apr || apr.status !== 'pending') {
+          await answer('این مورد قبلاً تصمیم‌گیری شده است.');
+          return;
+        }
+        const role = await this.getUserProjectRole(user, apr.project_id);
+        if (!isProjectExecutive(role)) {
+          await answer('🔒 فقط ادمین سیستم یا ادمین پروژه');
+          return;
+        }
+        this.pendingInputByChat.set(chatId, {
+          kind: 'reject_approval',
+          approvalId,
+          projectId: apr.project_id,
+        });
+        await answer();
+        await this.sendMessage(
+          chatId,
+          '📝 دلیل رد کردن را بنویس و بفرست (در Audit Log ثبت می‌شود)، یا دکمه زیر را بزن:',
+          [
+            [
+              { text: '❌ رد بدون دلیل', callback_data: `apr:no_now:${approvalId}` },
+              { text: 'انصراف', callback_data: 'menu:cancel_input' },
+            ],
+          ],
+        );
+        return;
+      }
     }
 
-    // Council report actions: require Write/Project Admin/System Admin on the council's project
+    // Write Request callbacks: req:ok:<id> | req:no:<id> | req:no_now:<id>
+    if (data.startsWith('req:')) {
+      const [, action, requestId] = data.split(':');
+      if (!requestId) return;
+
+      if (action === 'ok') {
+        const resMsg = await this.finalizeWriteRequest(chatId, user, requestId, 'approved');
+        await answer(resMsg);
+        return;
+      }
+      if (action === 'no_now') {
+        this.pendingInputByChat.delete(chatId);
+        const resMsg = await this.finalizeWriteRequest(chatId, user, requestId, 'rejected');
+        await answer(resMsg);
+        return;
+      }
+      if (action === 'no') {
+        const reqRes = await query<{ project_id: string; status: string }>(
+          `SELECT project_id, status FROM telegram_requests WHERE id = $1`,
+          [requestId],
+        );
+        const req = reqRes.rows[0];
+        if (!req || req.status !== 'pending') {
+          await answer('این درخواست قبلاً تصمیم‌گیری شده است.');
+          return;
+        }
+        const role = await this.getUserProjectRole(user, req.project_id);
+        if (!isProjectExecutive(role)) {
+          await answer('🔒 فقط ادمین پروژه یا ادمین سیستم');
+          return;
+        }
+        this.pendingInputByChat.set(chatId, {
+          kind: 'reject_request',
+          requestId,
+          projectId: req.project_id,
+        });
+        await answer();
+        await this.sendMessage(
+          chatId,
+          '📝 دلیل رد کردن این درخواست را بنویس (به درخواست‌دهنده ارسال و در Audit Log ثبت می‌شود):',
+          [
+            [
+              { text: '❌ رد بدون دلیل', callback_data: `req:no_now:${requestId}` },
+              { text: 'انصراف', callback_data: 'menu:cancel_input' },
+            ],
+          ],
+        );
+        return;
+      }
+    }
+
+    // Council callbacks: cnc:note | cnc:notes | cnc:docs | cnc:roadmap | cnc:reref | cnc:reref_now
     if (data.startsWith('cnc:')) {
       const [, action, councilId] = data.split(':');
       if (!councilId) return;
@@ -1165,9 +1682,49 @@ export class TelegramBotService {
         await answer('جلسه شورا پیدا نشد');
         return;
       }
-      const role = await this.getUserProjectRole(user, detail.session.project_id);
-      if (!canWriteProject(role)) {
-        await answer('🔒 نیاز به دسترسی Write روی این پروژه دارید');
+      const projectId = detail.session.project_id;
+      const role = await this.getUserProjectRole(user, projectId);
+
+      if (action === 'notes') {
+        if (!role) {
+          await answer('دسترسی ندارید');
+          return;
+        }
+        await answer();
+        const notes = await listCouncilNotes(councilId);
+        const text =
+          notes.length === 0
+            ? '📌 هنوز نوتی روی این صورتجلسه ثبت نشده است.'
+            : [
+                `📌 نوت‌های ثبت‌شده روی «${detail.session.title}» (${notes.length}):`,
+                '',
+                ...notes.map(
+                  (n, idx) =>
+                    `${idx + 1}. ${n.author_name} (${n.author_role}):\n${n.note_text}`,
+                ),
+              ].join('\n');
+        await this.sendMessage(chatId, text);
+        return;
+      }
+
+      if (action === 'note') {
+        if (!canWriteProject(role)) {
+          await answer('🔒 فقط کاربران Write و ادمین‌ها می‌توانند نوت بگذارند');
+          return;
+        }
+        await answer();
+        this.pendingInputByChat.set(chatId, { kind: 'council_note', councilId, projectId });
+        await this.sendMessage(
+          chatId,
+          '📝 نوت یا نظر خودت روی صورتجلسه را بنویس و بفرست (با نام شما ثبت و برای ادمین پروژه ارسال می‌شود):',
+          [[{ text: '❌ لغو', callback_data: 'menu:cancel_input' }]],
+        );
+        return;
+      }
+
+      // Executive-only council decisions (Docs, Roadmap, Re-Refine)
+      if (!isProjectExecutive(role)) {
+        await answer('🔒 تصمیمات اجرایی صورتجلسه فقط توسط ادمین پروژه یا ادمین سیستم انجام می‌شود');
         return;
       }
 
@@ -1175,10 +1732,25 @@ export class TelegramBotService {
         await answer('در حال تولید داکیومنت...');
         await this.sendMessage(
           chatId,
-          '📝 Mastermind در حال به‌روزرسانی داکیومنت‌ها از روی صورت‌جلسه است...',
+          '📄 Mastermind در حال به‌روزرسانی داکیومنت‌ها از روی صورتجلسه و نوت‌ها است...',
         );
         try {
-          await councilService.generateDocsFromMinutes(councilId);
+          const notes = await listCouncilNotes(councilId);
+          const extra =
+            notes.length > 0
+              ? `Team notes to respect:\n${notes.map((n) => `- ${n.author_name}: ${n.note_text}`).join('\n')}`
+              : undefined;
+          await councilService.generateDocsFromMinutes(councilId, extra);
+          await recordTelegramAudit({
+            projectId,
+            actorChatId: chatId,
+            actorName: userDisplayName(user),
+            actorRole: role!,
+            actionType: 'council_docs',
+            targetId: councilId,
+            decision: 'executed',
+            content: detail.session.title,
+          });
           await this.sendMessage(
             chatId,
             '✅ داکیومنت‌ها (docs/ و roadmap.md) با موفقیت به‌روزرسانی شدند!',
@@ -1197,11 +1769,21 @@ export class TelegramBotService {
         await answer('در حال سینک Roadmap...');
         try {
           if (!this.engine) throw new Error('Engine unavailable');
-          await this.engine.discoverRoadmap(detail.session.project_id);
+          await this.engine.discoverRoadmap(projectId);
           await query(
             `UPDATE council_sessions SET status = 'planned', updated_at = NOW() WHERE id = $1`,
             [councilId],
           );
+          await recordTelegramAudit({
+            projectId,
+            actorChatId: chatId,
+            actorName: userDisplayName(user),
+            actorRole: role!,
+            actionType: 'council_roadmap',
+            targetId: councilId,
+            decision: 'executed',
+            content: detail.session.title,
+          });
           await this.sendMessage(chatId, '✅ Roadmap و مایلستون‌ها با موفقیت سینک شدند!');
         } catch (err) {
           await this.sendMessage(
@@ -1212,23 +1794,80 @@ export class TelegramBotService {
         return;
       }
 
-      if (action === 'follow') {
+      if (action === 'reref') {
         await answer();
-        this.pendingInputByChat.set(chatId, {
-          kind: 'council_followup',
-          councilId,
-          projectId: detail.session.project_id,
-        });
+        this.pendingInputByChat.set(chatId, { kind: 'council_rerefine', councilId, projectId });
+        const notes = await listCouncilNotes(councilId);
         await this.sendMessage(
           chatId,
-          '💬 فیدبک یا سوالات تکمیلی خودت رو بنویس و بفرست تا شورا راند بعدی رو اجرا کنه و گزارش جدید بفرسته:',
-          [[{ text: '❌ لغو', callback_data: 'menu:cancel_input' }]],
+          `🔄 فیدبک تکمیلی خودت رو برای راند بعدی ریفاین بنویس (${notes.length} نوت ثبت‌شده تیم هم خودکار ضمیمه می‌شه) یا دکمه زیر رو بزن:`,
+          [
+            [
+              { text: '▶️ اجرا با همین نوت‌های ثبت‌شده', callback_data: `cnc:reref_now:${councilId}` },
+              { text: '❌ لغو', callback_data: 'menu:cancel_input' },
+            ],
+          ],
         );
+        return;
+      }
+
+      if (action === 'reref_now') {
+        this.pendingInputByChat.delete(chatId);
+        await answer('در حال شروع راند بعدی...');
+        await this.executeCouncilReRefine(chatId, user, councilId, projectId, role!, '');
         return;
       }
     }
 
     await answer();
+  }
+
+  private async executeCouncilReRefine(
+    chatId: string,
+    actor: TelegramUserRow,
+    councilId: string,
+    projectId: string,
+    role: string,
+    adminFeedback: string,
+  ): Promise<void> {
+    try {
+      const notes = await listCouncilNotes(councilId);
+      const parts: string[] = [];
+      if (notes.length > 0) {
+        parts.push(
+          `Team Notes:\n${notes.map((n) => `- ${n.author_name} (${n.author_role}): ${n.note_text}`).join('\n')}`,
+        );
+      }
+      if (adminFeedback.trim()) {
+        parts.push(`Admin Direction (${userDisplayName(actor)}):\n${adminFeedback.trim()}`);
+      }
+      const combined = parts.join('\n\n') || 'Please refine further and clarify open decisions.';
+
+      const session = await councilService.addFeedbackAndRunRound({
+        councilId,
+        feedback: combined,
+      });
+      this.pendingCouncilTargets.set(session.id, { projectId });
+      await recordTelegramAudit({
+        projectId,
+        actorChatId: chatId,
+        actorName: userDisplayName(actor),
+        actorRole: role,
+        actionType: 'council_rerefine',
+        targetId: councilId,
+        decision: 'executed',
+        content: combined.slice(0, 1500),
+      });
+      await this.sendMessage(
+        chatId,
+        `🔄 راند ${session.current_round} ریفاین شروع شد (با ${notes.length} نوت تیم). گزارش جدید به محض آماده شدن ارسال می‌شود.`,
+      );
+    } catch (err) {
+      await this.sendMessage(
+        chatId,
+        `❌ خطا در شروع راند بعدی: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   private async sendMainMenu(chatId: string, user: TelegramUserRow): Promise<void> {
@@ -1239,17 +1878,16 @@ export class TelegramBotService {
     }
     const { project: proj, access } = active;
     const canWrite = canWriteProject(access);
-    const canApprove = canApproveProject(access);
+    const isExec = isProjectExecutive(access);
 
-    const [notifyEnabled, pendingRes] = await Promise.all([
-      isTelegramNotificationsEnabled(),
-      query<{ cnt: number }>(
-        `SELECT COUNT(*) as cnt FROM human_approvals WHERE status = 'pending' AND project_id = $1`,
-        [proj.id],
-      ),
-    ]);
+    const pendingRes = await query<{ cnt: number }>(
+      `SELECT COUNT(*) as cnt FROM human_approvals WHERE status = 'pending' AND project_id = $1`,
+      [proj.id],
+    );
     const pendingCount = Number(pendingRes.rows[0]?.cnt || 0);
     const activeProcs = processRegistry.listActive().length;
+    const notifyOn = user.notifications_enabled === 1;
+    const mutedAll = user.is_admin === 1 && user.mute_all === 1;
 
     const text = [
       `🎼 Beethoven Control Panel`,
@@ -1257,38 +1895,51 @@ export class TelegramBotService {
       `👤 نقش شما روی این پروژه: ${roleLabelFa(access)}`,
       `⚡ ایجنت‌های فعال الان: ${activeProcs}`,
       `🛑 تاییدهای انسانی منتظر این پروژه: ${pendingCount}`,
-      `🔔 اعلان‌های عمومی: ${notifyEnabled ? 'روشن' : 'خاموش'}`,
+      `🔔 اعلان‌های شخصی شما: ${mutedAll ? '🔇 سکوت کامل (Mute All)' : notifyOn ? 'روشن' : 'خاموش'}`,
     ].join('\n');
 
     const buttons: TelegramInlineButton[][] = [
       [
         { text: '📊 وضعیت و سهمیه (Status)', callback_data: 'menu:status' },
         {
-          text: canApprove ? `✅ تاییدها (${pendingCount})` : `👀 تاییدها (${pendingCount})`,
+          text: isExec ? `✅ تاییدها (${pendingCount})` : `👀 تاییدها (${pendingCount})`,
           callback_data: 'menu:approvals',
         },
       ],
     ];
 
-    if (canWrite) {
+    if (isExec) {
       buttons.push([
         proj.status === 'ACTIVE'
           ? { text: '⏸ توقف پروژه (Pause)', callback_data: 'menu:pause' }
           : { text: '▶️ ادامه کار (Resume)', callback_data: 'menu:resume' },
         { text: '🏛 ریفاین خودکار (شورا)', callback_data: 'menu:refine' },
       ]);
+    } else if (canWrite) {
+      buttons.push([
+        proj.status === 'ACTIVE'
+          ? { text: '⏸ درخواست توقف پروژه', callback_data: 'menu:pause' }
+          : { text: '▶️ درخواست ادامه پروژه', callback_data: 'menu:resume' },
+        { text: '🏛 درخواست ریفاین (با تایید ادمین)', callback_data: 'menu:refine' },
+      ]);
     }
 
-    const bottomRow: TelegramInlineButton[] = [
-      { text: '📁 تغییر پروژه', callback_data: 'menu:projects' },
-    ];
-    if (user.is_admin === 1) {
-      bottomRow.unshift({
-        text: notifyEnabled ? '🔕 خاموش کردن اعلان‌ها' : '🔔 روشن کردن اعلان‌ها',
+    buttons.push([
+      {
+        text: notifyOn ? '🔕 خاموش کردن اعلان‌های من' : '🔔 روشن کردن اعلان‌های من',
         callback_data: 'menu:toggle_notify',
-      });
+      },
+      { text: '📁 تغییر پروژه', callback_data: 'menu:projects' },
+    ]);
+
+    if (user.is_admin === 1) {
+      buttons.push([
+        {
+          text: mutedAll ? '🔊 خروج از سکوت کامل (Unmute All)' : '🔇 ساکت کردن همه پروژه‌ها (Mute All)',
+          callback_data: 'menu:toggle_mute_all',
+        },
+      ]);
     }
-    buttons.push(bottomRow);
 
     await this.sendMessage(chatId, text, buttons);
   }
@@ -1342,7 +1993,7 @@ export class TelegramBotService {
       return;
     }
     const { project: proj, access } = active;
-    const canWrite = canWriteProject(access);
+    const isExec = isProjectExecutive(access);
 
     const [quota, pendingRes, msRes, tasksRes] = await Promise.all([
       getAgentQuotaSummary(),
@@ -1419,7 +2070,7 @@ export class TelegramBotService {
       `🛑 تاییدهای انسانی منتظر این پروژه: ${pendingApprovals}`,
     ];
 
-    const buttons: TelegramInlineButton[][] = canWrite
+    const buttons: TelegramInlineButton[][] = isExec
       ? [
           [
             { text: '🔄 بروزرسانی', callback_data: 'menu:status' },
@@ -1446,7 +2097,7 @@ export class TelegramBotService {
       return;
     }
     const { project: proj, access } = active;
-    const canApprove = canApproveProject(access);
+    const canApprove = isProjectExecutive(access);
 
     const res = await query<{ id: string }>(
       `SELECT id FROM human_approvals WHERE status = 'pending' AND project_id = $1 ORDER BY created_at ASC LIMIT 10`,
@@ -1465,7 +2116,7 @@ export class TelegramBotService {
     }
   }
 
-  private async handlePauseResume(
+  private async handlePauseResumeAction(
     chatId: string,
     user: TelegramUserRow,
     action: 'pause' | 'resume',
@@ -1481,8 +2132,35 @@ export class TelegramBotService {
     }
 
     const proj = active.project;
+
+    // Write user CANNOT pause/resume directly — sends an approval request to Project Admin!
+    if (!isProjectExecutive(active.access)) {
+      await this.createWriteApprovalRequest({
+        projectId: proj.id,
+        requestType: action === 'pause' ? 'pause_project' : 'resume_project',
+        requester: user,
+        requesterRole: active.access,
+        summaryText:
+          action === 'pause'
+            ? `درخواست توقف پروژه ${proj.name}`
+            : `درخواست ادامه کار پروژه ${proj.name}`,
+      });
+      return;
+    }
+
+    const actorName = userDisplayName(user);
     if (action === 'pause') {
       await this.engine.pauseProject(proj.id);
+      await recordTelegramAudit({
+        projectId: proj.id,
+        actorChatId: chatId,
+        actorName,
+        actorRole: active.access!,
+        actionType: 'project_pause',
+        targetId: proj.id,
+        decision: 'executed',
+        content: `Paused project ${proj.name}`,
+      });
       await this.sendMessage(
         chatId,
         `⏸ پروژه ${proj.name} متوقف (PAUSED) شد. تسک جدیدی شروع نمی‌شود.`,
@@ -1495,6 +2173,16 @@ export class TelegramBotService {
       );
     } else {
       await this.engine.resumeProject(proj.id);
+      await recordTelegramAudit({
+        projectId: proj.id,
+        actorChatId: chatId,
+        actorName,
+        actorRole: active.access!,
+        actionType: 'project_resume',
+        targetId: proj.id,
+        decision: 'executed',
+        content: `Resumed project ${proj.name}`,
+      });
       await this.sendMessage(chatId, `▶️ پروژه ${proj.name} دوباره فعال (ACTIVE) شد!`, [
         [
           { text: '📊 وضعیت', callback_data: 'menu:status' },
@@ -1504,40 +2192,83 @@ export class TelegramBotService {
     }
   }
 
-  private async handleToggleNotifications(chatId: string): Promise<void> {
-    const next = !(await isTelegramNotificationsEnabled());
-    await setTelegramNotificationsEnabled(next);
+  private async handleTogglePersonalNotifications(
+    chatId: string,
+    user: TelegramUserRow,
+  ): Promise<void> {
+    const next = user.notifications_enabled === 1 ? 0 : 1;
+    await query(`UPDATE telegram_users SET notifications_enabled = $1 WHERE chat_id = $2`, [
+      next,
+      chatId,
+    ]);
     await this.sendMessage(
       chatId,
-      next
-        ? '🔔 اعلان‌های عمومی تلگرام روشن شد.'
-        : '🔕 اعلان‌های عمومی تلگرام خاموش شد (تاییدهای انسانی همچنان ارسال می‌شوند).',
+      next === 1
+        ? '🔔 اعلان‌های عمومی شخصی شما روشن شد.'
+        : '🔕 اعلان‌های عمومی شخصی شما خاموش شد.',
       [[{ text: '🏠 منوی اصلی', callback_data: 'menu:home' }]],
     );
   }
 
-  private async promptForRefineTopic(chatId: string, proj: any): Promise<void> {
+  private async promptForRefineTopic(
+    chatId: string,
+    proj: any,
+    access: EffectiveProjectRole,
+  ): Promise<void> {
     this.pendingInputByChat.set(chatId, { kind: 'refine_topic', projectId: proj.id });
+    const isExec = isProjectExecutive(access);
     await this.sendMessage(
       chatId,
       [
-        `🏛 حالت ریفاین خودکار (Multi-Agent Council) برای پروژه ${proj.name}`,
+        `🏛 ${isExec ? 'ریفاین خودکار (Multi-Agent Council)' : 'درخواست ریفاین خودکار (با تایید ادمین پروژه)'} — پروژه ${proj.name}`,
         '',
-        'درخواست، فیچر جدید یا موضوعی که می‌خوای ایجنت‌ها (Mastermind, Product, CTO/Architect, QA/Security) روش تحقیق و بحث کنن رو بنویس و بفرست.',
-        '(این حالت کاملاً Read-Only هست و هیچ کدی تغییر نمی‌ده؛ آخرش گزارش کامل رو همینجا برات می‌فرستم.)',
+        'موضوع یا فیچری که می‌خوای ایجنت‌ها روش تحقیق و بحث کنن رو بنویس و بفرست.',
+        isExec
+          ? '(شورا بلافاصله به صورت Read-Only شروع می‌شه و گزارش صورتجلسه رو همینجا برات می‌فرستم.)'
+          : '(ابتدا برای تایید به ادمین پروژه ارسال می‌شه و بعد از تایید، شورا شروع به تحقیق می‌کنه.)',
       ].join('\n'),
       [[{ text: '❌ لغو', callback_data: 'menu:cancel_input' }]],
     );
   }
 
-  private async startAutoRefine(chatId: string, projectId: string, topic: string): Promise<void> {
+  private async handleRefineSubmission(
+    chatId: string,
+    user: TelegramUserRow,
+    projectId: string,
+    access: EffectiveProjectRole,
+    topic: string,
+  ): Promise<void> {
+    // Write user -> must be approved by Project Admin first!
+    if (!isProjectExecutive(access)) {
+      await this.createWriteApprovalRequest({
+        projectId,
+        requestType: 'refine_start',
+        requester: user,
+        requesterRole: access,
+        payload: { topic },
+        summaryText: topic,
+      });
+      return;
+    }
+
+    // Project Admin / System Admin -> starts directly & logs to audit!
     try {
       const session = await councilService.createAndStartSession({
         projectId,
         topic,
         selectedRoles: ['mastermind', 'product_manager', 'cto_architect', 'qa_security'],
       });
-      this.pendingCouncilReports.set(session.id, chatId);
+      this.pendingCouncilTargets.set(session.id, { projectId, requesterChatId: chatId });
+      await recordTelegramAudit({
+        projectId,
+        actorChatId: chatId,
+        actorName: userDisplayName(user),
+        actorRole: access!,
+        actionType: 'refine_start',
+        targetId: session.id,
+        decision: 'executed',
+        content: topic,
+      });
       await this.sendMessage(
         chatId,
         [
@@ -1552,29 +2283,6 @@ export class TelegramBotService {
       await this.sendMessage(
         chatId,
         `❌ خطا در شروع ریفاین خودکار: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-  }
-
-  private async startCouncilFollowup(
-    chatId: string,
-    councilId: string,
-    feedback: string,
-  ): Promise<void> {
-    try {
-      const session = await councilService.addFeedbackAndRunRound({
-        councilId,
-        feedback,
-      });
-      this.pendingCouncilReports.set(session.id, chatId);
-      await this.sendMessage(
-        chatId,
-        `💬 فیدبک ثبت شد! شورا راند ${session.current_round} رو شروع کرد و گزارش جدید رو همینجا برات می‌فرستم.`,
-      );
-    } catch (err) {
-      await this.sendMessage(
-        chatId,
-        `❌ خطا در ارسال فیدبک: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }
