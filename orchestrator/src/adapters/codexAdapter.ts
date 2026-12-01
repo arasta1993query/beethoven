@@ -288,7 +288,14 @@ export class CodexCliAdapter implements ICodexAdapter {
     if (options.resumeSessionId) {
       args.push('resume', '--json', '-o', lastMessageFile);
       if (!options.readOnly) {
-        args.push('-c', 'sandbox_mode="workspace-write"', '-c', 'approval_policy="never"');
+        args.push(
+          '-c',
+          'sandbox_mode="workspace-write"',
+          '-c',
+          'approval_policy="never"',
+          '-c',
+          'sandbox_workspace_write.network_access=true',
+        );
         if (writableCacheDirs.length > 0) {
           args.push(
             '-c',
@@ -312,7 +319,7 @@ export class CodexCliAdapter implements ICodexAdapter {
         args.push('-s', 'read-only');
       } else {
         // --approve-for-me automatically enables the workspace-write sandbox
-        args.push('--approve-for-me');
+        args.push('--approve-for-me', '-c', 'sandbox_workspace_write.network_access=true');
         if (writableCacheDirs.length > 0) {
           args.push(
             '-c',
