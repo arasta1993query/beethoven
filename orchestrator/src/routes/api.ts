@@ -665,8 +665,9 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
         allowed_command_prefixes = COALESCE($16::jsonb, allowed_command_prefixes),
         git_policy = COALESCE($17::jsonb, git_policy),
         docs_paths = COALESCE($18::jsonb, docs_paths),
+        auto_approve_task_gates = COALESCE($19, auto_approve_task_gates),
         updated_at = NOW()
-       WHERE id = $19 RETURNING *`,
+       WHERE id = $20 RETURNING *`,
       [
         d.name ?? null,
         d.description ?? null,
@@ -686,6 +687,7 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
         d.allowedCommandPrefixes ? JSON.stringify(d.allowedCommandPrefixes) : null,
         d.gitPolicy ? JSON.stringify(d.gitPolicy) : null,
         d.docsPaths ? JSON.stringify(d.docsPaths) : null,
+        typeof d.autoApproveTaskGates === 'boolean' ? (d.autoApproveTaskGates ? 1 : 0) : null,
         req.params.id,
       ],
     );

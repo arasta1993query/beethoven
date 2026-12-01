@@ -92,6 +92,7 @@ export function App() {
     maxReviewAttempts: 5,
     autoCommit: true,
     autoPush: true,
+    autoApproveTaskGates: true,
   });
 
   // Refinement chat state
@@ -300,6 +301,7 @@ export function App() {
         maxReviewAttempts: p.max_review_attempts ?? 5,
         autoCommit: p.git_policy?.autoCommit ?? true,
         autoPush: p.git_policy?.autoPush ?? true,
+        autoApproveTaskGates: p.auto_approve_task_gates !== 0 && p.auto_approve_task_gates !== false,
       });
     }
   }, [projectDetail?.project?.id, projectDetail?.project?.updated_at]);
@@ -1830,6 +1832,17 @@ export function App() {
                   />
                   Auto Push
                 </label>
+                <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                  <input
+                    type="checkbox"
+                    style={{ width: 'auto' }}
+                    checked={editProj.autoApproveTaskGates}
+                    onChange={(e) =>
+                      setEditProj({ ...editProj, autoApproveTaskGates: e.target.checked })
+                    }
+                  />
+                  Skip Pre-Task Approval Gates (Full Autonomous)
+                </label>
               </div>
               <button
                 className="primary"
@@ -1865,6 +1878,7 @@ export function App() {
                           autoCommit: editProj.autoCommit,
                           autoPush: editProj.autoPush,
                         },
+                        autoApproveTaskGates: editProj.autoApproveTaskGates,
                       }),
                     });
                     setBannerSuccess('Project settings saved.');

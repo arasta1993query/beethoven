@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { config } from '../config/env.js';
 import { redactSecrets, validateVerificationCommand } from './security.js';
+import { ensureBeethovenTmpDirSync } from './tmpManager.js';
 
 export interface CommandVerificationResult {
   command: string;
@@ -108,10 +109,11 @@ function executeSafeCommand(
     let stderr = '';
     let timedOut = false;
 
+    const tmpDir = ensureBeethovenTmpDirSync();
     const child = spawn(bin, args, {
       cwd,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, CI: 'true' },
+      env: { ...process.env, CI: 'true', TMPDIR: tmpDir, TEMP: tmpDir, TMP: tmpDir },
     });
 
     const timer = setTimeout(() => {

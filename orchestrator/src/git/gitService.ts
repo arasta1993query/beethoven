@@ -198,6 +198,40 @@ export class GitService {
     });
   }
 
+  /**
+   * Starts merging `devBranch` into a task worktree so Codex can resolve code merge conflicts
+   * in-place without touching the main repository's `devBranch`.
+   */
+  async startMergeDevIntoWorktree(
+    worktreePath: string,
+    devBranch: string,
+  ): Promise<{ conflicted: boolean; conflictFiles: string[]; error?: string }> {
+    try {
+      await this.git(worktreePath, ['merge', '--no-edit', devBranch]);
+      return { conflicted: false, conflictFiles: [] };
+    } catch (err) {
+      const { stdout } = await this.git(worktreePath, ['diff', '--name-only', '--diff-filter=U']).catch(
+        () => ({ stdout: '' }),
+      );
+      const conflictFiles = stdout
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (conflictFiles.length > 0) {
+        return { conflicted: true, conflictFiles };
+      }
+      return {
+        conflicted: false,
+        conflictFiles: [],
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async abortMergeIfInProgress(worktreePath: string): Promise<void> {
+    await this.git(worktreePath, ['merge', '--abort']).catch(() => {});
+  }
+
   async listWorktrees(repoPath: string): Promise<Array<{ path: string; branch?: string; head?: string }>> {
     const safeRepo = assertAllowedRepoPath(repoPath);
     const { stdout } = await this.git(safeRepo, ['worktree', 'list', '--porcelain']);

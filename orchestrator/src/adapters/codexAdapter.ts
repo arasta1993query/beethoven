@@ -5,6 +5,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { config } from '../config/env.js';
 import { redactSecrets } from '../services/security.js';
+import { ensureBeethovenTmpDirSync } from '../services/tmpManager.js';
 import {
   type AgentExecutionResult,
   type AgentRunOptions,
@@ -143,7 +144,13 @@ export class CodexCliAdapter implements ICodexAdapter {
   }
 
   private buildEnv(): NodeJS.ProcessEnv {
-    const env: NodeJS.ProcessEnv = { ...process.env };
+    const tmpDir = ensureBeethovenTmpDirSync();
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      TMPDIR: tmpDir,
+      TEMP: tmpDir,
+      TMP: tmpDir,
+    };
     // Never automatically switch to paid API billing unless explicitly opted in.
     if (!config.useOpenAiApiKey) {
       delete env.OPENAI_API_KEY;

@@ -45,6 +45,7 @@ import {
 } from '../services/security.js';
 import { parseQuotaResetAt } from '../services/quotaResetParser.js';
 import { extractCoveredTestScenarios } from '../services/testCoverageExtractor.js';
+import { cleanupStaleTempDirs } from '../services/tmpManager.js';
 import { runVerificationCommands } from '../services/verifier.js';
 import { detectDependencyCycle, fileScopesOverlap, selectEligibleTasks } from './scheduler.js';
 
@@ -69,6 +70,7 @@ export interface ProjectRow {
   claude_cooldown_until?: string | null;
   codex_cooldown_until?: string | null;
   pause_reason?: string | null;
+  auto_approve_task_gates?: number | boolean | null;
   max_concurrent_workers: number;
   max_review_attempts: number;
   verification_commands: string[];
@@ -1376,8 +1378,8 @@ export class OrchestratorEngine {
       let task = await this.getTask(taskId);
       if (!project || !task) return;
 
-      // Human approval gate before starting sensitive tasks
-      if (task.requires_human_approval) {
+      // Human approval gate before starting sensitive tasks (skipped when Full Autonomous / auto_approve_task_gates is enabled)
+      if (task.requires_human_approval && !project.auto_approve_task_gates) {
         const approved = await this.hasApprovedGate(projectId, taskId, 'task_approval');
         if (!approved) {
           await this.transitionTask(
@@ -1485,7 +1487,7 @@ export class OrchestratorEngine {
             ]);
           }
 
-          const implResult = await this.runTrackedAgent({
+          let implResult = await this.runTrackedAgent({
             projectId,
             taskId,
             sessionId: codexSessionDbId,
@@ -1503,6 +1505,32 @@ export class OrchestratorEngine {
               `UPDATE agent_sessions SET external_session_id = $1, last_used_at = NOW(), updated_at = NOW() WHERE id = $2`,
               [codexExternalId, codexSessionDbId],
             );
+          }
+
+          // Auto-retry once in the SAME Codex session on timeout so near-finished work completes without human approval
+          if (implResult.status === 'timed_out' && codexExternalId) {
+            logger.warn(
+              { projectId, taskId, codexExternalId },
+              'Codex timed out during implementation — auto-resuming same session once',
+            );
+            implResult = await this.runTrackedAgent({
+              projectId,
+              taskId,
+              sessionId: codexSessionDbId,
+              agentType: 'codex',
+              phase: 'implementing',
+              workingDir: worktreePath,
+              prompt: `TIMEOUT RESUME: Your previous Codex run timed out after making partial progress in this worktree. Run \`git status\` / \`git diff --stat\`, do NOT redo completed work, finish any remaining acceptance criteria, and ensure verification commands pass.`,
+              model: project.codex_model,
+              resumeExternalSessionId: codexExternalId,
+            });
+            if (implResult.sessionId) {
+              codexExternalId = implResult.sessionId;
+              await query(
+                `UPDATE agent_sessions SET external_session_id = $1, last_used_at = NOW(), updated_at = NOW() WHERE id = $2`,
+                [codexExternalId, codexSessionDbId],
+              );
+            }
           }
 
           if (implResult.status !== 'succeeded') {
@@ -1806,13 +1834,83 @@ export class OrchestratorEngine {
           await gitService.commitWorktreeChanges(worktreePath, commitMsg);
         }
 
-        const mergeRes = await gitService.integrateTaskBranch({
+        let mergeRes = await gitService.integrateTaskBranch({
           repoPath: project.repo_path,
           devBranch: project.dev_branch,
           taskBranch: branchName,
           mergeStrategy: gitPolicy.mergeStrategy,
           commitMessage: `merge(${task.task_key.toLowerCase()}): ${task.title}`,
         });
+
+        // Auto-resolve code merge conflicts via Codex (1 attempt) before escalating to human approval
+        if (!mergeRes.merged && mergeRes.conflict) {
+          const freshProjForConflict = await this.getProject(projectId);
+          if (freshProjForConflict && !this.isAgentCoolingDown(freshProjForConflict, 'codex')) {
+            logger.warn(
+              { projectId, taskId, conflictFiles: mergeRes.conflictFiles },
+              'Code merge conflict detected — attempting automatic resolution via Codex in worktree',
+            );
+            const wtMerge = await gitService.startMergeDevIntoWorktree(
+              worktreePath,
+              project.dev_branch,
+            );
+            if (wtMerge.conflicted) {
+              const conflictPrompt = [
+                `MERGE CONFLICT RESOLUTION for task ${task.task_key} (${task.title}).`,
+                `Merging latest \`${project.dev_branch}\` into your task worktree produced Git conflict markers in:`,
+                ...wtMerge.conflictFiles.map((f) => `- ${f}`),
+                '',
+                `Instructions:`,
+                `1. Inspect and resolve ALL conflict markers (<<<<<<< / ======= / >>>>>>>) cleanly, preserving BOTH the latest \`${project.dev_branch}\` changes AND all requirements of ${task.task_key}.`,
+                `2. Do NOT drop features or break API contracts introduced by other merged tasks.`,
+                `3. Run verification commands (${(task.verification_commands.length > 0 ? task.verification_commands : project.verification_commands).join(' ; ') || 'project tests'}) and confirm everything builds and passes.`,
+              ].join('\n');
+
+              const conflictFixRes = await this.runTrackedAgent({
+                projectId,
+                taskId,
+                sessionId: codexSessionDbId,
+                agentType: 'codex',
+                phase: 'fixing',
+                workingDir: worktreePath,
+                prompt: conflictPrompt,
+                model: project.codex_model,
+              });
+
+              if (conflictFixRes.status === 'succeeded') {
+                const verifyCmds =
+                  task.verification_commands.length > 0
+                    ? task.verification_commands
+                    : project.verification_commands;
+                const verif =
+                  verifyCmds.length > 0
+                    ? await runVerificationCommands({
+                        workingDir: worktreePath,
+                        commands: verifyCmds,
+                        allowedPrefixes: project.allowed_command_prefixes,
+                      })
+                    : { allPassed: true, results: [] };
+                if (verif.allPassed) {
+                  await gitService.commitWorktreeChanges(
+                    worktreePath,
+                    `merge(${task.task_key.toLowerCase()}): resolve merge conflicts with ${project.dev_branch}`,
+                  );
+                  mergeRes = await gitService.integrateTaskBranch({
+                    repoPath: project.repo_path,
+                    devBranch: project.dev_branch,
+                    taskBranch: branchName,
+                    mergeStrategy: gitPolicy.mergeStrategy,
+                    commitMessage: `merge(${task.task_key.toLowerCase()}): ${task.title}`,
+                  });
+                } else {
+                  await gitService.abortMergeIfInProgress(worktreePath);
+                }
+              } else {
+                await gitService.abortMergeIfInProgress(worktreePath);
+              }
+            }
+          }
+        }
 
         if (!mergeRes.merged) {
           await this.transitionTask(
@@ -1878,11 +1976,63 @@ export class OrchestratorEngine {
             ? task.verification_commands
             : project.verification_commands;
         if (mergeRes.alteredReviewedCode && finalCommands.length > 0) {
-          const postMergeVerif = await runVerificationCommands({
+          let postMergeVerif = await runVerificationCommands({
             workingDir: project.repo_path,
             commands: finalCommands,
             allowedPrefixes: project.allowed_command_prefixes,
           });
+
+          // Auto-fix post-merge integration failures via Codex (up to 2 attempts) before escalating to human
+          if (!postMergeVerif.allPassed) {
+            const freshProjForFix = await this.getProject(projectId);
+            if (freshProjForFix && !this.isAgentCoolingDown(freshProjForFix, 'codex')) {
+              for (let fixAttempt = 1; fixAttempt <= 2 && !postMergeVerif.allPassed; fixAttempt++) {
+                const failureSummary = postMergeVerif.results
+                  .filter((r) => !r.passed)
+                  .map(
+                    (r) =>
+                      `Command: ${r.command} (exit ${r.exitCode})\nSTDOUT:\n${r.stdout.slice(-2500)}\nSTDERR:\n${r.stderr.slice(-2500)}`,
+                  )
+                  .join('\n\n---\n\n');
+
+                logger.warn(
+                  { projectId, taskId, fixAttempt },
+                  'Post-merge integration test failed — attempting automatic fix via Codex on dev branch',
+                );
+                const pmFixRes = await this.runTrackedAgent({
+                  projectId,
+                  taskId,
+                  sessionId: codexSessionDbId,
+                  agentType: 'codex',
+                  phase: 'fixing',
+                  workingDir: project.repo_path,
+                  prompt: [
+                    `POST-MERGE INTEGRATION FIX (Attempt ${fixAttempt}/2) for ${task.task_key}: ${task.title}`,
+                    `Your task merged cleanly into \`${project.dev_branch}\`, which had parallel changes from another task, causing post-merge verification to fail.`,
+                    `Make the smallest targeted fix on \`${project.dev_branch}\` so ALL commands pass without reverting other merged tasks' features.`,
+                    '',
+                    `=== FAILED VERIFICATION OUTPUT ===`,
+                    failureSummary,
+                  ].join('\n'),
+                  model: project.codex_model,
+                });
+                if (pmFixRes.status !== 'succeeded') break;
+
+                postMergeVerif = await runVerificationCommands({
+                  workingDir: project.repo_path,
+                  commands: finalCommands,
+                  allowedPrefixes: project.allowed_command_prefixes,
+                });
+                if (postMergeVerif.allPassed && gitPolicy.autoCommit) {
+                  await gitService.commitWorktreeChanges(
+                    project.repo_path,
+                    `fix(${task.task_key.toLowerCase()}): resolve post-merge integration test failure`,
+                  );
+                }
+              }
+            }
+          }
+
           if (!postMergeVerif.allPassed) {
             await this.transitionTask(
               projectId,
@@ -2004,6 +2154,7 @@ export class OrchestratorEngine {
     } finally {
       clearInterval(heartbeat);
       await this.releaseTaskLease(taskId).catch(() => {});
+      await cleanupStaleTempDirs().catch(() => {});
     }
   }
 
