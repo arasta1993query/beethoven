@@ -15,8 +15,10 @@ build/
 *.pem
 
 # Runtime data & logs
-data/
-logs/
+/data/
+/logs/
+/orchestrator/data/
+/orchestrator/logs/
 worktrees/
 *.log
 
