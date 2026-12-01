@@ -1,10 +1,8 @@
 import { useState } from 'react';
-import { apiFetch } from '../api/client';
+import { createProject } from '../features/projects/api/projectsApi';
+import type { ModelOptions } from '../features/system/api/systemApi';
 
-export interface ModelOptions {
-  claude: Array<{ id: string; label: string }>;
-  codex: Array<{ id: string; label: string }>;
-}
+export type { ModelOptions };
 
 export interface NewProjectPageProps {
   discoveredRepos: any[];
@@ -221,27 +219,24 @@ export function NewProjectPage({
         disabled={busy}
         onClick={() =>
           runAction(async () => {
-            const res = await apiFetch<{ project: any }>('/projects', {
-              method: 'POST',
-              body: JSON.stringify({
-                name: newProj.name,
-                repoPath: newProj.repoPath,
-                devBranch: newProj.devBranch,
-                claudeModel: newProj.claudeModel || null,
-                codexModel: newProj.codexModel || null,
-                maxConcurrentWorkers: newProj.maxConcurrentWorkers,
-                maxReviewAttempts: newProj.maxReviewAttempts,
-                verificationCommands: newProj.verificationCommands
-                  .split('\n')
-                  .map((s) => s.trim())
-                  .filter(Boolean),
-                gitPolicy: {
-                  autoCommit: newProj.autoCommit,
-                  autoPush: newProj.autoPush,
-                  allowMainPush: false,
-                },
-                initializeGitIfMissing: newProj.initializeGitIfMissing,
-              }),
+            const res = await createProject({
+              name: newProj.name,
+              repoPath: newProj.repoPath,
+              devBranch: newProj.devBranch,
+              claudeModel: newProj.claudeModel || null,
+              codexModel: newProj.codexModel || null,
+              maxConcurrentWorkers: newProj.maxConcurrentWorkers,
+              maxReviewAttempts: newProj.maxReviewAttempts,
+              verificationCommands: newProj.verificationCommands
+                .split('\n')
+                .map((s) => s.trim())
+                .filter(Boolean),
+              gitPolicy: {
+                autoCommit: newProj.autoCommit,
+                autoPush: newProj.autoPush,
+                allowMainPush: false,
+              },
+              initializeGitIfMissing: newProj.initializeGitIfMissing,
             });
             onCreated(res.project.id);
           })

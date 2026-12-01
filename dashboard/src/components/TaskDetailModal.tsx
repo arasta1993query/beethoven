@@ -1,5 +1,12 @@
 import { useEffect, useState } from 'react';
-import { apiFetch } from '../api/client';
+import {
+  cancelTask,
+  getTaskDetail,
+  retryTask,
+  sendSessionMessage,
+  skipTask,
+  updateTaskPrompt,
+} from '../features/execution/api/executionApi';
 
 interface TaskDetailProps {
   taskId: string;
@@ -18,7 +25,7 @@ export function TaskDetailModal({ taskId, onClose, onUpdated }: TaskDetailProps)
 
   async function load() {
     try {
-      const res = await apiFetch<any>(`/tasks/${taskId}`);
+      const res = await getTaskDetail(taskId);
       setData(res);
       setEditPrompt(res.task?.implementation_prompt || '');
       if (res.sessions?.length && !manualSessionId) {
@@ -83,20 +90,20 @@ export function TaskDetailModal({ taskId, onClose, onUpdated }: TaskDetailProps)
           <button
             disabled={busy}
             className="primary"
-            onClick={() => action(() => apiFetch(`/tasks/${taskId}/retry`, { method: 'POST', body: JSON.stringify({ resetSession: false }) }))}
+            onClick={() => action(() => retryTask(taskId, false))}
           >
             Retry (Keep Session)
           </button>
           <button
             disabled={busy}
-            onClick={() => action(() => apiFetch(`/tasks/${taskId}/retry`, { method: 'POST', body: JSON.stringify({ resetSession: true }) }))}
+            onClick={() => action(() => retryTask(taskId, true))}
           >
             Reassign (Fresh Session)
           </button>
           <button
             disabled={busy}
             className="danger"
-            onClick={() => action(() => apiFetch(`/tasks/${taskId}/cancel`, { method: 'POST' }))}
+            onClick={() => action(() => cancelTask(taskId))}
           >
             Cancel Active
           </button>
@@ -104,12 +111,7 @@ export function TaskDetailModal({ taskId, onClose, onUpdated }: TaskDetailProps)
             disabled={busy}
             onClick={() => {
               if (window.confirm(`Skip task ${task.task_key}? Dependent tasks will be unblocked.`)) {
-                void action(() =>
-                  apiFetch(`/tasks/${taskId}/skip`, {
-                    method: 'POST',
-                    body: JSON.stringify({ confirm: true, reason: 'Skipped from dashboard' }),
-                  }),
-                );
+                void action(() => skipTask(taskId, 'Skipped from dashboard'));
               }
             }}
           >
@@ -130,14 +132,7 @@ export function TaskDetailModal({ taskId, onClose, onUpdated }: TaskDetailProps)
             <button
               style={{ marginTop: 8 }}
               disabled={busy}
-              onClick={() =>
-                action(() =>
-                  apiFetch(`/tasks/${taskId}`, {
-                    method: 'PATCH',
-                    body: JSON.stringify({ implementationPrompt: editPrompt }),
-                  }),
-                )
-              }
+              onClick={() => action(() => updateTaskPrompt(taskId, editPrompt))}
             >
               Save Prompt Changes
             </button>
@@ -178,10 +173,7 @@ export function TaskDetailModal({ taskId, onClose, onUpdated }: TaskDetailProps)
                 className="primary"
                 onClick={() =>
                   action(async () => {
-                    const out = await apiFetch<any>(`/sessions/${manualSessionId}/message`, {
-                      method: 'POST',
-                      body: JSON.stringify({ message: manualMsg }),
-                    });
+                    const out = await sendSessionMessage(manualSessionId, manualMsg);
                     setManualReply(out.result?.textOutput || JSON.stringify(out.result));
                     setManualMsg('');
                   })

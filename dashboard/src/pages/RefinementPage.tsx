@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { apiFetch } from '../api/client';
 import { CouncilPanel } from '../components/CouncilPanel';
+import {
+  generateStructuredPlan,
+  sendRefinementMessage,
+} from '../features/refinement/api/refinementApi';
 
 export interface RefinementPageProps {
   projectDetail: any;
@@ -129,13 +132,10 @@ export function RefinementPage({
               disabled={busy || !chatInput.trim()}
               onClick={() =>
                 runAction(async () => {
-                  await apiFetch(`/projects/${projectDetail.project.id}/refinement/message`, {
-                    method: 'POST',
-                    body: JSON.stringify({
-                      message: chatInput,
-                      allowDocEdits: allowRefineDocEdits,
-                      attachSessionId: attachSessionId.trim() || undefined,
-                    }),
+                  await sendRefinementMessage(projectDetail.project.id, {
+                    message: chatInput,
+                    allowDocEdits: allowRefineDocEdits,
+                    attachSessionId: attachSessionId.trim() || undefined,
                   });
                   setChatInput('');
                 })
@@ -158,10 +158,7 @@ export function RefinementPage({
               disabled={busy}
               onClick={() =>
                 runAction(async () => {
-                  await apiFetch(`/projects/${projectDetail.project.id}/plan/generate`, {
-                    method: 'POST',
-                    body: JSON.stringify({ additionalInstructions: planInstructions }),
-                  });
+                  await generateStructuredPlan(projectDetail.project.id, planInstructions);
                   onPlanGenerated();
                 })
               }

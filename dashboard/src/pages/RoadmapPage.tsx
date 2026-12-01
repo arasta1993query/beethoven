@@ -1,5 +1,11 @@
 import { useState } from 'react';
-import { apiFetch } from '../api/client';
+import { resumeProject } from '../features/projects/api/projectsApi';
+import {
+  discoverRoadmap,
+  runMilestone,
+  startDoItAll,
+  stopAutoContinue,
+} from '../features/roadmap/api/roadmapApi';
 import { statusBadgeClass } from '../utils/statusBadge';
 
 export interface RoadmapPageProps {
@@ -45,10 +51,7 @@ export function RoadmapPage({
               onClick={() =>
                 runAction(async () => {
                   setBannerSuccess('');
-                  const out = await apiFetch<any>(
-                    `/projects/${projectDetail.project.id}/roadmap/discover`,
-                    { method: 'POST' },
-                  );
+                  const out = await discoverRoadmap(projectDetail.project.id);
                   setBannerSuccess(
                     `Detected ${out.milestones?.length ?? 0} milestones from: ${(out.detectedFiles || []).join(', ') || 'repository docs'}`,
                   );
@@ -63,9 +66,7 @@ export function RoadmapPage({
                 disabled={busy}
                 onClick={() =>
                   runAction(async () => {
-                    await apiFetch(`/projects/${projectDetail.project.id}/roadmap/stop-auto`, {
-                      method: 'POST',
-                    });
+                    await stopAutoContinue(projectDetail.project.id);
                     setBannerSuccess('Auto-continue stopped (active tasks will finish safely).');
                   })
                 }
@@ -79,9 +80,7 @@ export function RoadmapPage({
                 onClick={() =>
                   runAction(async () => {
                     setBannerSuccess('');
-                    await apiFetch(`/projects/${projectDetail.project.id}/roadmap/do-it-all`, {
-                      method: 'POST',
-                    });
+                    await startDoItAll(projectDetail.project.id);
                     setBannerSuccess(
                       'Do It All started! Beethoven will run remaining milestones automatically (in parallel where safe).',
                     );
@@ -159,13 +158,7 @@ export function RoadmapPage({
                 <button
                   className="primary"
                   disabled={busy}
-                  onClick={() =>
-                    runAction(() =>
-                      apiFetch(`/projects/${projectDetail.project.id}/resume`, {
-                        method: 'POST',
-                      }),
-                    )
-                  }
+                  onClick={() => runAction(() => resumeProject(projectDetail.project.id))}
                 >
                   Resume / Clear Cooldown
                 </button>
@@ -243,10 +236,7 @@ export function RoadmapPage({
                             setBannerSuccess('');
                             setRunningMilestoneKey(m.milestone_key);
                             try {
-                              await apiFetch(
-                                `/projects/${projectDetail.project.id}/milestones/${encodeURIComponent(m.milestone_key)}/run`,
-                                { method: 'POST' },
-                              );
+                              await runMilestone(projectDetail.project.id, m.milestone_key);
                               setBannerSuccess(`Started milestone ${m.milestone_key}!`);
                               onGoToExecution();
                             } finally {

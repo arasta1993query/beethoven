@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { apiFetch, connectLiveSocket, getToken, setToken } from './api/client';
+import { connectLiveSocket, getToken, setToken } from './api/client';
 import type { ProjectAnalytics } from './components/AnalyticsPanel';
 import {
   type ActivityItem,
@@ -8,13 +8,25 @@ import {
   parseAgentLine,
 } from './components/LiveActivityPanel';
 import { TaskDetailModal } from './components/TaskDetailModal';
+import { getProjectAnalytics } from './features/analytics/api/analyticsApi';
+import { listApprovals } from './features/approvals/api/approvalsApi';
+import { getTaskDetail } from './features/execution/api/executionApi';
+import { getProjectExecutions } from './features/logs/api/logsApi';
+import { listNotifications } from './features/notifications/api/notificationsApi';
+import { getProjectDetail, listProjects } from './features/projects/api/projectsApi';
+import {
+  DEFAULT_MODEL_OPTIONS,
+  discoverLocalRepos,
+  getAgentsHealth,
+  getAvailableModels,
+  type ModelOptions,
+} from './features/system/api/systemApi';
 import {
   AnalyticsPage,
   ApprovalsPage,
   ExecutionPage,
   LoginPage,
   LogsPage,
-  type ModelOptions,
   NewProjectPage,
   NotificationsPage,
   RefinementPage,
@@ -34,10 +46,7 @@ export function App() {
 
   const [agentsHealth, setAgentsHealth] = useState<any>(null);
   const [discoveredRepos, setDiscoveredRepos] = useState<any[]>([]);
-  const [modelOptions, setModelOptions] = useState<ModelOptions>({
-    claude: [{ id: '', label: 'CLI Default (Recommended)' }],
-    codex: [{ id: '', label: 'CLI Default (Recommended)' }],
-  });
+  const [modelOptions, setModelOptions] = useState<ModelOptions>(DEFAULT_MODEL_OPTIONS);
 
   const initialRoute = useRef(parseRoute(window.location.pathname)).current;
   const [projects, setProjects] = useState<any[]>([]);
@@ -179,15 +188,12 @@ export function App() {
   async function refreshAll() {
     try {
       const [h, p, a, n, d, m] = await Promise.all([
-        apiFetch<any>('/system/agents'),
-        apiFetch<{ projects: any[] }>('/projects'),
-        apiFetch<{ approvals: any[] }>('/approvals'),
-        apiFetch<{ notifications: any[] }>('/notifications'),
-        apiFetch<{ repos: any[] }>('/system/discover-repos').catch(() => ({ repos: [] })),
-        apiFetch<ModelOptions>('/system/models').catch(() => ({
-          claude: [{ id: '', label: 'CLI Default (Recommended)' }],
-          codex: [{ id: '', label: 'CLI Default (Recommended)' }],
-        })),
+        getAgentsHealth(),
+        listProjects(),
+        listApprovals(),
+        listNotifications(),
+        discoverLocalRepos(),
+        getAvailableModels(),
       ]);
       setAgentsHealth(h);
       setProjects(p.projects);
@@ -227,21 +233,19 @@ export function App() {
 
   async function refreshProject(id: string) {
     try {
-      const detail = await apiFetch<any>(`/projects/${id}`);
+      const detail = await getProjectDetail(id);
       setProjectDetail(detail);
-      apiFetch<ProjectAnalytics>(`/projects/${id}/analytics`)
+      getProjectAnalytics(id)
         .then((an) => setAnalytics(an))
         .catch(() => {});
       try {
-        const execData = await apiFetch<{ executions: any[]; reviews: any[] }>(
-          `/projects/${id}/executions`,
-        );
+        const execData = await getProjectExecutions(id);
         setDbLogs(execData);
       } catch {
         const tasks = (detail.tasks || []) as any[];
         const taskDetails = await Promise.all(
           tasks.slice(0, 20).map((t) =>
-            apiFetch<any>(`/tasks/${t.id}`).catch(() => ({ executions: [], reviews: [] })),
+            getTaskDetail(t.id).catch(() => ({ executions: [], reviews: [] })),
           ),
         );
         const executions: any[] = [];

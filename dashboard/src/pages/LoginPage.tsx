@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { apiFetch, setToken } from '../api/client';
+import { setToken } from '../api/client';
+import { login } from '../features/auth/api/authApi';
 
 export interface LoginPageProps {
   onSuccess: () => void;
@@ -14,10 +15,7 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
     e.preventDefault();
     setLoginError('');
     try {
-      const res = await apiFetch<{ token: string }>('/auth/login', {
-        method: 'POST',
-        body: JSON.stringify({ username, password }),
-      });
+      const res = await login({ username, password });
       setToken(res.token);
       onSuccess();
     } catch (err) {

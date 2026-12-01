@@ -1,5 +1,12 @@
 import { useEffect, useState } from 'react';
-import { apiFetch } from '../api/client';
+import {
+  generateCouncilDocs,
+  getCouncilSession,
+  listCouncilSessions,
+  sendCouncilFollowup,
+  startCouncilSession,
+  syncCouncilToRoadmap,
+} from '../features/refinement/api/refinementApi';
 
 interface CouncilRole {
   key: string;
@@ -87,9 +94,7 @@ export function CouncilPanel({ projectId, projectName, onRoadmapSynced }: Counci
 
   async function loadList() {
     try {
-      const res = await apiFetch<{ sessions: CouncilSession[]; roles: CouncilRole[] }>(
-        `/projects/${projectId}/council`,
-      );
+      const res = await listCouncilSessions<CouncilSession, CouncilRole>(projectId);
       setRoles(res.roles || []);
       setSessions(res.sessions || []);
       if (!selectedId && res.sessions?.length > 0 && !creating) {
@@ -102,10 +107,7 @@ export function CouncilPanel({ projectId, projectName, onRoadmapSynced }: Counci
 
   async function loadDetail(id: string) {
     try {
-      const res = await apiFetch<{
-        session: CouncilSession;
-        contributions: CouncilContribution[];
-      }>(`/council/${id}`);
+      const res = await getCouncilSession<CouncilSession, CouncilContribution>(id);
       setDetail(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -153,15 +155,12 @@ export function CouncilPanel({ projectId, projectName, onRoadmapSynced }: Counci
         .split('\n')
         .map((s) => s.trim())
         .filter(Boolean);
-      const res = await apiFetch<{ session: CouncilSession }>(`/projects/${projectId}/council`, {
-        method: 'POST',
-        body: JSON.stringify({
-          title: title.trim() || undefined,
-          topic: topic.trim(),
-          referenceUrls: urls,
-          referenceContext: refContext.trim(),
-          selectedRoles,
-        }),
+      const res = await startCouncilSession<CouncilSession>(projectId, {
+        title: title.trim() || undefined,
+        topic: topic.trim(),
+        referenceUrls: urls,
+        referenceContext: refContext.trim(),
+        selectedRoles,
       });
       setTitle('');
       setTopic('');
@@ -184,10 +183,7 @@ export function CouncilPanel({ projectId, projectName, onRoadmapSynced }: Counci
     setError('');
     setNotice('');
     try {
-      await apiFetch(`/council/${selectedId}/followup`, {
-        method: 'POST',
-        body: JSON.stringify({ feedback: feedback.trim() }),
-      });
+      await sendCouncilFollowup(selectedId, feedback.trim());
       setFeedback('');
       await loadDetail(selectedId);
       setNotice('Follow-up round started with your feedback!');
@@ -204,10 +200,7 @@ export function CouncilPanel({ projectId, projectName, onRoadmapSynced }: Counci
     setError('');
     setNotice('');
     try {
-      await apiFetch(`/council/${selectedId}/generate-docs`, {
-        method: 'POST',
-        body: JSON.stringify({ instructions: feedback.trim() || undefined }),
-      });
+      await generateCouncilDocs(selectedId, feedback.trim() || undefined);
       setFeedback('');
       await loadDetail(selectedId);
       await loadList();
@@ -227,7 +220,7 @@ export function CouncilPanel({ projectId, projectName, onRoadmapSynced }: Counci
     setError('');
     setNotice('');
     try {
-      await apiFetch(`/council/${selectedId}/to-roadmap`, { method: 'POST' });
+      await syncCouncilToRoadmap(selectedId);
       await loadDetail(selectedId);
       await loadList();
       setNotice('Roadmap synced into Milestones! Switching to Roadmap & Milestones...');

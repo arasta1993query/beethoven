@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { apiFetch } from '../api/client';
+import { getExecutionLog } from '../features/logs/api/logsApi';
 import { statusBadgeClass } from '../utils/statusBadge';
 
 export interface LogsPageProps {
@@ -123,7 +123,7 @@ export function LogsPage({ projectName, dbLogs }: LogsPageProps) {
                   <button
                     onClick={async () => {
                       if (loadedExecLogs[ex.id]) return;
-                      const res = await apiFetch<{ log: any }>(`/executions/${ex.id}/log`);
+                      const res = await getExecutionLog(ex.id);
                       setLoadedExecLogs((prev) => ({ ...prev, [ex.id]: res.log }));
                     }}
                   >

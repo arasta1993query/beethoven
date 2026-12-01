@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { apiFetch } from '../api/client';
-import type { ModelOptions } from './NewProjectPage';
+import { updateProjectSettings } from '../features/projects/api/projectsApi';
+import type { ModelOptions } from '../features/system/api/systemApi';
 
 export interface SettingsPageProps {
   project: any;
@@ -241,30 +241,27 @@ export function SettingsPage({
             const safeCodex = modelOptions.codex.some((m) => m.id === editProj.codexModel)
               ? editProj.codexModel
               : '';
-            await apiFetch(`/projects/${project.id}`, {
-              method: 'PATCH',
-              body: JSON.stringify({
-                name: editProj.name,
-                devBranch: editProj.devBranch,
-                claudeModel: safeClaude || null,
-                claudeDocsModel: editProj.claudeDocsModel || 'sonnet',
-                codexModel: safeCodex || null,
-                claudeEffort: editProj.claudeEffort,
-                claudeDocsEffort: editProj.claudeDocsEffort,
-                codexEffort: editProj.codexEffort,
-                maxConcurrentWorkers: editProj.maxConcurrentWorkers,
-                maxReviewAttempts: editProj.maxReviewAttempts,
-                verificationCommands: editProj.verificationCommands
-                  .split('\n')
-                  .map((s) => s.trim())
-                  .filter(Boolean),
-                gitPolicy: {
-                  ...(project.git_policy || {}),
-                  autoCommit: editProj.autoCommit,
-                  autoPush: editProj.autoPush,
-                },
-                autoApproveTaskGates: editProj.autoApproveTaskGates,
-              }),
+            await updateProjectSettings(project.id, {
+              name: editProj.name,
+              devBranch: editProj.devBranch,
+              claudeModel: safeClaude || null,
+              claudeDocsModel: editProj.claudeDocsModel || 'sonnet',
+              codexModel: safeCodex || null,
+              claudeEffort: editProj.claudeEffort,
+              claudeDocsEffort: editProj.claudeDocsEffort,
+              codexEffort: editProj.codexEffort,
+              maxConcurrentWorkers: editProj.maxConcurrentWorkers,
+              maxReviewAttempts: editProj.maxReviewAttempts,
+              verificationCommands: editProj.verificationCommands
+                .split('\n')
+                .map((s) => s.trim())
+                .filter(Boolean),
+              gitPolicy: {
+                ...(project.git_policy || {}),
+                autoCommit: editProj.autoCommit,
+                autoPush: editProj.autoPush,
+              },
+              autoApproveTaskGates: editProj.autoApproveTaskGates,
             });
             setBannerSuccess('Project settings saved.');
           })

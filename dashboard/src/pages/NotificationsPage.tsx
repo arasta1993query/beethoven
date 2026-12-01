@@ -1,4 +1,4 @@
-import { apiFetch } from '../api/client';
+import { markNotificationRead } from '../features/notifications/api/notificationsApi';
 import { statusBadgeClass } from '../utils/statusBadge';
 
 export interface NotificationsPageProps {
@@ -21,11 +21,7 @@ export function NotificationsPage({ notifications, runAction }: NotificationsPag
               </span>
             </div>
             {!n.read_at && (
-              <button
-                onClick={() =>
-                  runAction(() => apiFetch(`/notifications/${n.id}/read`, { method: 'POST' }))
-                }
-              >
+              <button onClick={() => runAction(() => markNotificationRead(n.id))}>
                 Mark Read
               </button>
             )}

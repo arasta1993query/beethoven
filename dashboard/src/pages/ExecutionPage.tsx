@@ -1,4 +1,5 @@
-import { apiFetch } from '../api/client';
+import { approvePlan } from '../features/execution/api/executionApi';
+import { pauseProject, resumeProject } from '../features/projects/api/projectsApi';
 import { statusBadgeClass } from '../utils/statusBadge';
 
 export interface ExecutionPageProps {
@@ -42,14 +43,7 @@ export function ExecutionPage({
               <button
                 className="success"
                 disabled={busy}
-                onClick={() =>
-                  runAction(() =>
-                    apiFetch(`/projects/${projectDetail.project.id}/plan/approve`, {
-                      method: 'POST',
-                      body: JSON.stringify({ startImmediately: true }),
-                    }),
-                  )
-                }
+                onClick={() => runAction(() => approvePlan(projectDetail.project.id, true))}
               >
                 Approve Plan &amp; Start
               </button>
@@ -57,13 +51,7 @@ export function ExecutionPage({
             {projectDetail.project.status === 'ACTIVE' ? (
               <button
                 disabled={busy}
-                onClick={() =>
-                  runAction(() =>
-                    apiFetch(`/projects/${projectDetail.project.id}/pause`, {
-                      method: 'POST',
-                    }),
-                  )
-                }
+                onClick={() => runAction(() => pauseProject(projectDetail.project.id))}
               >
                 Pause Scheduling
               </button>
@@ -72,13 +60,7 @@ export function ExecutionPage({
                 <button
                   className="primary"
                   disabled={busy}
-                  onClick={() =>
-                    runAction(() =>
-                      apiFetch(`/projects/${projectDetail.project.id}/resume`, {
-                        method: 'POST',
-                      }),
-                    )
-                  }
+                  onClick={() => runAction(() => resumeProject(projectDetail.project.id))}
                 >
                   Resume Autonomous Dev
                 </button>
@@ -151,13 +133,7 @@ export function ExecutionPage({
                 <button
                   className="primary"
                   disabled={busy}
-                  onClick={() =>
-                    runAction(() =>
-                      apiFetch(`/projects/${projectDetail.project.id}/resume`, {
-                        method: 'POST',
-                      }),
-                    )
-                  }
+                  onClick={() => runAction(() => resumeProject(projectDetail.project.id))}
                 >
                   Resume / Clear Cooldown
                 </button>

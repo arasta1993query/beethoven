@@ -1,4 +1,4 @@
-import { apiFetch } from '../api/client';
+import { resolveApproval } from '../features/approvals/api/approvalsApi';
 import { statusBadgeClass } from '../utils/statusBadge';
 
 export interface ApprovalsPageProps {
@@ -28,28 +28,14 @@ export function ApprovalsPage({ approvals, busy, runAction }: ApprovalsPageProps
                 <button
                   className="success"
                   disabled={busy}
-                  onClick={() =>
-                    runAction(() =>
-                      apiFetch(`/approvals/${a.id}/resolve`, {
-                        method: 'POST',
-                        body: JSON.stringify({ decision: 'approved' }),
-                      }),
-                    )
-                  }
+                  onClick={() => runAction(() => resolveApproval(a.id, 'approved'))}
                 >
                   Approve
                 </button>
                 <button
                   className="danger"
                   disabled={busy}
-                  onClick={() =>
-                    runAction(() =>
-                      apiFetch(`/approvals/${a.id}/resolve`, {
-                        method: 'POST',
-                        body: JSON.stringify({ decision: 'rejected' }),
-                      }),
-                    )
-                  }
+                  onClick={() => runAction(() => resolveApproval(a.id, 'rejected'))}
                 >
                   Reject
                 </button>
