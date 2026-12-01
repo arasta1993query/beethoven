@@ -20,11 +20,19 @@ export function mergeActivityItems(
     if (item.itemKey) {
       const idx = next.findIndex((x) => x.itemKey === item.itemKey);
       if (idx >= 0) {
-        next[idx] = {
+        const wasRunning = next[idx].status === 'running';
+        const updated = {
           ...next[idx],
           ...item,
           detail: item.detail ?? next[idx].detail,
         };
+        if (wasRunning && item.status !== 'running') {
+          // Move newly finished item to the end of completed history so it stays right where it finished
+          next.splice(idx, 1);
+          next.push(updated);
+        } else {
+          next[idx] = updated;
+        }
         continue;
       }
     }
@@ -194,20 +202,31 @@ export function parseAgentLine(
     const out: ActivityItem[] = [];
     if (parsed.type === 'stream_progress') {
       const kb = ((Number(parsed.bytes) || 0) / 1024).toFixed(1);
+      const tok = Number(parsed.approxTokens) || 0;
+      const tokLabel = tok >= 1000 ? `~${(tok / 1000).toFixed(1)}k tok` : tok > 0 ? `~${tok} tok` : '';
+      const meta = [ `${kb} KB`, tokLabel ].filter(Boolean).join(' · ');
+      const toolName = typeof parsed.toolName === 'string' && parsed.toolName ? parsed.toolName : 'StructuredOutput';
       const kindLabel =
         parsed.kind === 'structured_json'
-          ? `Generating structured JSON... (${kb} KB streamed)`
+          ? `Generating ${toolName}... (${meta})`
           : parsed.kind === 'thinking'
-            ? `Claude is thinking... (${kb} KB streamed)`
-            : `Claude is writing response... (${kb} KB streamed)`;
+            ? `Claude is thinking... (${meta})`
+            : `Claude is writing... (${meta})`;
+      const preview = typeof parsed.preview === 'string' && parsed.preview.trim() ? parsed.preview : undefined;
       out.push({
         id: `${Date.now()}-${Math.random()}`,
         itemKey: `claude-stream-${executionId}`,
         timestamp,
         agent,
-        kind: parsed.kind === 'thinking' ? 'thinking' : 'message',
+        kind:
+          parsed.kind === 'thinking'
+            ? 'thinking'
+            : parsed.kind === 'structured_json'
+              ? 'tool'
+              : 'message',
         status: 'running',
         title: kindLabel,
+        detail: preview,
       });
       return out;
     }
@@ -334,7 +353,12 @@ export function LiveActivityPanel({
   if (!open) return null;
 
   const filtered = filter === 'all' ? items : items.filter((i) => i.agent === filter);
-  const hasRunningCard = filtered.some((i) => i.status === 'running');
+  // Keep completed/settled items above, and pin active loading (running) items at the very bottom
+  // so new messages stack above the loading cards until a loading card finishes and joins the history.
+  const completedItems = filtered.filter((i) => i.status !== 'running');
+  const runningItems = filtered.filter((i) => i.status === 'running');
+  const orderedItems = [...completedItems, ...runningItems];
+  const hasRunningCard = runningItems.length > 0;
 
   return (
     <div
@@ -406,7 +430,7 @@ export function LiveActivityPanel({
             No live activity captured yet. Events appear here automatically while Claude or Codex runs.
           </div>
         ) : (
-          filtered.map((item) => (
+          orderedItems.map((item) => (
             <div
               key={item.id}
               className="card"

@@ -160,6 +160,9 @@ export class ClaudeCliAdapter implements IClaudeAdapter {
       let stdoutLineBuf = '';
       let streamBytes = 0;
       let streamKind: 'structured_json' | 'thinking' | 'text' = 'text';
+      let streamToolName: string | undefined;
+      let streamPreview = '';
+      let liveOutputTokens = 0;
       let lastProgressEmitAt = 0;
       let lastEmittedKind: string | null = null;
 
@@ -173,9 +176,20 @@ export class ClaudeCliAdapter implements IClaudeAdapter {
               const ev = parsed.event;
               if (ev?.type === 'content_block_start') {
                 const cbType = ev.content_block?.type;
-                if (cbType === 'thinking') streamKind = 'thinking';
-                else if (cbType === 'tool_use') streamKind = 'structured_json';
-                else if (cbType === 'text') streamKind = 'text';
+                streamPreview = '';
+                if (cbType === 'thinking') {
+                  streamKind = 'thinking';
+                  streamToolName = undefined;
+                } else if (cbType === 'tool_use') {
+                  streamKind = 'structured_json';
+                  streamToolName =
+                    typeof ev.content_block?.name === 'string'
+                      ? ev.content_block.name
+                      : 'StructuredOutput';
+                } else if (cbType === 'text') {
+                  streamKind = 'text';
+                  streamToolName = undefined;
+                }
               } else if (ev?.type === 'content_block_delta') {
                 const delta = ev.delta || {};
                 let chunkStr = '';
@@ -191,12 +205,15 @@ export class ClaudeCliAdapter implements IClaudeAdapter {
                 }
                 if (chunkStr) {
                   streamBytes += Buffer.byteLength(chunkStr, 'utf8');
+                  streamPreview = (streamPreview + chunkStr).slice(-700);
                 }
+              } else if (ev?.type === 'message_delta' && ev.usage?.output_tokens) {
+                liveOutputTokens = Number(ev.usage.output_tokens) || liveOutputTokens;
               }
               const now = Date.now();
               if (
                 streamBytes > 0 &&
-                (streamKind !== lastEmittedKind || now - lastProgressEmitAt >= 1500)
+                (streamKind !== lastEmittedKind || now - lastProgressEmitAt >= 900)
               ) {
                 lastProgressEmitAt = now;
                 lastEmittedKind = streamKind;
@@ -204,7 +221,10 @@ export class ClaudeCliAdapter implements IClaudeAdapter {
                   `${JSON.stringify({
                     type: 'stream_progress',
                     kind: streamKind,
+                    toolName: streamToolName,
                     bytes: streamBytes,
+                    approxTokens: liveOutputTokens || Math.max(1, Math.round(streamBytes / 4)),
+                    preview: redactSecrets(streamPreview.trim().slice(-500)),
                   })}\n`,
                 );
               }
