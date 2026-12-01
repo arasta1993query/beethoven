@@ -7,6 +7,7 @@ import { runMigrations } from './db/migrate.js';
 import { pool } from './db/pool.js';
 import { logger } from './services/logger.js';
 import { processRegistry } from './services/processRegistry.js';
+import { telegramBotService } from './services/telegramBotService.js';
 import { OrchestratorEngine } from './workflows/orchestratorEngine.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -54,6 +55,7 @@ async function main() {
   const { server } = createApp(engine);
 
   await engine.start();
+  await telegramBotService.start(engine);
 
   server.listen(config.port, config.host, () => {
     logger.info(
@@ -64,6 +66,7 @@ async function main() {
 
   const shutdown = async (signal: string) => {
     logger.info({ signal }, 'Gracefully shutting down Beethoven Orchestrator');
+    telegramBotService.stop();
     engine.stop();
     // Terminate ONLY child processes spawned by this orchestrator (never unrelated CLI sessions)
     for (const active of processRegistry.listActive()) {

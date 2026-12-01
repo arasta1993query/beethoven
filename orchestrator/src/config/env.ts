@@ -53,6 +53,9 @@ export interface AppConfig {
   telegramEnabled: boolean;
   telegramBotToken: string;
   telegramChatId: string;
+  telegramAllowedChatIds: string[];
+  telegramProxyUrl: string;
+  telegramNotificationsDefault: boolean;
   nodeEnv: string;
 }
 
@@ -99,6 +102,16 @@ export function loadConfig(): AppConfig {
     telegramEnabled: parseBoolEnv('TELEGRAM_ENABLED', false),
     telegramBotToken: process.env.TELEGRAM_BOT_TOKEN || '',
     telegramChatId: process.env.TELEGRAM_CHAT_ID || '',
+    telegramAllowedChatIds: (
+      process.env.TELEGRAM_ALLOWED_CHAT_IDS ||
+      process.env.TELEGRAM_CHAT_ID ||
+      ''
+    )
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+    telegramProxyUrl: process.env.TELEGRAM_PROXY_URL || '',
+    telegramNotificationsDefault: parseBoolEnv('TELEGRAM_NOTIFICATIONS_DEFAULT', false),
     nodeEnv: process.env.NODE_ENV || 'production',
   };
 }

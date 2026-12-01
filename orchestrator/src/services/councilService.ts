@@ -783,6 +783,10 @@ class CouncilService {
         `UPDATE council_sessions SET status = 'failed', last_error = $1, updated_at = NOW() WHERE id = $2`,
         [msg, councilId],
       ).catch(() => {});
+      eventBus.emitEvent({
+        type: 'project.updated',
+        payload: { councilId, councilStatus: 'failed' },
+      });
       logger.error({ err, councilId }, 'Council session failed');
     } finally {
       this.runningCouncils.delete(councilId);

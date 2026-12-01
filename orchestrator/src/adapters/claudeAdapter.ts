@@ -1,6 +1,7 @@
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { config } from '../config/env.js';
+import { recordClaudeRateLimit } from '../services/agentQuotaService.js';
 import { redactSecrets } from '../services/security.js';
 import {
   type AgentExecutionResult,
@@ -232,6 +233,7 @@ export class ClaudeCliAdapter implements IClaudeAdapter {
             }
             if (parsed.type === 'rate_limit_event' && parsed.rate_limit_info) {
               const info = parsed.rate_limit_info as Record<string, any>;
+              recordClaudeRateLimit(info);
               const fiveHour = info.unifiedWindows?.five_hour;
               const hitFiveHourLimit =
                 Boolean(info.isUsingOverage) ||

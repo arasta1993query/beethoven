@@ -1,6 +1,18 @@
 import { config } from '../config/env.js';
 import { query } from '../db/pool.js';
 import { eventBus, logger } from '../services/logger.js';
+import {
+  isTelegramNotificationsEnabled,
+  telegramBotService,
+} from '../services/telegramBotService.js';
+
+const APPROVAL_GATE_EVENT_TYPES = new Set([
+  'plan_approval',
+  'task_approval',
+  'security_gate',
+  'human_intervention',
+  'merge_conflict',
+]);
 
 export type NotificationSeverity = 'info' | 'warning' | 'error' | 'critical';
 
@@ -47,11 +59,18 @@ export class NotificationService {
       },
     });
 
-    // Optional Telegram delivery (strictly disabled until explicitly configured)
-    if (config.telegramEnabled && config.telegramBotToken && config.telegramChatId) {
-      this.sendTelegram(notificationId, input.title, input.message, severity).catch((err) => {
-        logger.warn({ err }, 'Telegram notification delivery failed');
-      });
+    // Optional Telegram delivery:
+    // - Approval gates are delivered directly by TelegramBotService with interactive Approve/Reject buttons.
+    // - General notifications are only sent when the user has toggled Telegram notifications ON.
+    if (
+      telegramBotService.isConfigured() &&
+      !APPROVAL_GATE_EVENT_TYPES.has(input.eventType)
+    ) {
+      this.sendTelegramIfEnabled(notificationId, input.title, input.message, severity).catch(
+        (err) => {
+          logger.warn({ err }, 'Telegram notification delivery failed');
+        },
+      );
     }
 
     // Optional n8n webhook relay
@@ -62,23 +81,24 @@ export class NotificationService {
     }
   }
 
-  private async sendTelegram(
+  private async sendTelegramIfEnabled(
     notificationId: string | undefined,
     title: string,
     message: string,
     severity: NotificationSeverity,
   ): Promise<void> {
-    const text = `[Beethoven | ${severity.toUpperCase()}]\n${title}\n\n${message}`;
-    const url = `https://api.telegram.org/bot${config.telegramBotToken}/sendMessage`;
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: config.telegramChatId,
-        text: text.slice(0, 4000),
-      }),
-    });
-    if (res.ok && notificationId) {
+    const enabled = await isTelegramNotificationsEnabled();
+    if (!enabled) return;
+
+    const icon =
+      severity === 'critical' || severity === 'error'
+        ? '🚨'
+        : severity === 'warning'
+          ? '⚠️'
+          : '🔔';
+    const text = `${icon} [Beethoven | ${severity.toUpperCase()}]\n${title}\n\n${message}`;
+    await telegramBotService.broadcastToAllowedChats(text.slice(0, 3900));
+    if (notificationId) {
       await query('UPDATE notifications SET telegram_sent_at = NOW() WHERE id = $1', [
         notificationId,
       ]);
