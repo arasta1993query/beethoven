@@ -16,10 +16,12 @@ export interface ProjectAnalytics {
     runs: number;
     durationMs: number;
     inputTokens: number;
+    uncachedInputTokens?: number;
     outputTokens: number;
     cachedTokens: number;
     totalTokens: number;
     costUsd: number;
+    cacheHitPct?: number;
   };
   byAgent: Array<{
     agent: string;
@@ -137,12 +139,15 @@ export function AnalyticsPanel({
             </div>
           </div>
           <div className="card" style={{ margin: 0, background: '#0d1117' }}>
-            <div className="muted">Total Tokens</div>
+            <div className="muted">Total Tokens (deduped)</div>
             <div style={{ fontSize: 22, fontWeight: 700, color: '#58a6ff' }}>
               {fmtTokens(totals.totalTokens)}
             </div>
             <div className="muted" style={{ fontSize: 11 }}>
-              in: {fmtTokens(totals.inputTokens)} | out: {fmtTokens(totals.outputTokens)}
+              new in: <strong>{fmtTokens(totals.uncachedInputTokens ?? totals.inputTokens)}</strong> | cached:{' '}
+              {fmtTokens(totals.cachedTokens)}
+              {typeof totals.cacheHitPct === 'number' ? ` (${totals.cacheHitPct}%)` : ''} | out:{' '}
+              <strong>{fmtTokens(totals.outputTokens)}</strong>
             </div>
           </div>
           <div className="card" style={{ margin: 0, background: '#0d1117' }}>

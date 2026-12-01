@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 export interface ActivityItem {
   id: string;
   itemKey?: string; // Stable ID from Codex item.id or Claude tool_use id for in-place updates
+  executionId?: string;
   taskKey?: string;
   timestamp: string;
   agent: 'claude' | 'codex' | 'system';
@@ -361,10 +362,16 @@ export function LiveActivityPanel({
   if (!open) return null;
 
   const filtered = filter === 'all' ? items : items.filter((i) => i.agent === filter);
+  const activeExecIds = new Set(activeProcesses.map((p) => p.executionId));
+  // Only treat an item as actively running if its execution is still alive (or if activeProcesses is non-empty and item has no executionId)
+  const isEffectivelyRunning = (i: ActivityItem) =>
+    i.status === 'running' &&
+    activeProcesses.length > 0 &&
+    (!i.executionId || activeExecIds.has(i.executionId));
+
   // Keep completed/settled items above, and pin active loading (running) items at the very bottom
-  // so new messages stack above the loading cards until a loading card finishes and joins the history.
-  const completedItems = filtered.filter((i) => i.status !== 'running');
-  const runningItems = filtered.filter((i) => i.status === 'running');
+  const completedItems = filtered.filter((i) => !isEffectivelyRunning(i));
+  const runningItems = filtered.filter((i) => isEffectivelyRunning(i));
   const orderedItems = [...completedItems, ...runningItems];
   const hasRunningCard = runningItems.length > 0;
 
@@ -439,7 +446,9 @@ export function LiveActivityPanel({
             No live activity captured yet. Events appear here automatically while Claude or Codex runs.
           </div>
         ) : (
-          orderedItems.map((item) => (
+          orderedItems.map((item) => {
+            const itemRunning = isEffectivelyRunning(item);
+            return (
             <div
               key={item.id}
               className="card"
@@ -450,7 +459,7 @@ export function LiveActivityPanel({
                 maxWidth: '100%',
                 overflow: 'hidden',
                 background:
-                  item.status === 'running'
+                  itemRunning
                     ? '#151226'
                     : item.kind === 'thinking'
                       ? '#131622'
@@ -458,7 +467,7 @@ export function LiveActivityPanel({
                 borderColor:
                   item.status === 'error' || item.kind === 'error'
                     ? '#f85149'
-                    : item.status === 'running'
+                    : itemRunning
                       ? '#bc8cff'
                       : item.kind === 'command'
                         ? '#388bfd'
@@ -487,7 +496,7 @@ export function LiveActivityPanel({
                     wordBreak: 'break-word',
                   }}
                 >
-                  {item.status === 'running' ? (
+                  {itemRunning ? (
                     <span className="spinner" />
                   ) : (
                     <span style={{ marginRight: 6 }}>{KIND_ICON[item.kind]}</span>
@@ -514,7 +523,7 @@ export function LiveActivityPanel({
                   <strong>{item.title}</strong>
                 </div>
                 <span className="muted" style={{ fontSize: 11, flexShrink: 0, marginLeft: 8 }}>
-                  {item.status === 'running' ? 'running...' : new Date(item.timestamp).toLocaleTimeString()}
+                  {itemRunning ? 'running...' : new Date(item.timestamp).toLocaleTimeString()}
                 </span>
               </div>
               {item.detail && (
@@ -534,7 +543,8 @@ export function LiveActivityPanel({
                 </pre>
               )}
             </div>
-          ))
+          );
+          })
         )}
 
         {activeProcesses.length > 0 && !hasRunningCard && (

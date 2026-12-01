@@ -436,6 +436,7 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
 
     const rowsRes = await query<{
       id: string;
+      session_id: string | null;
       task_id: string | null;
       task_key: string | null;
       task_title: string | null;
@@ -452,12 +453,13 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
       cost_usd: number;
       status: string;
     }>(
-      `SELECT e.id, e.task_id, t.task_key, t.title AS task_title, t.milestone,
+      `SELECT e.id, e.session_id, e.task_id, t.task_key, t.title AS task_title, t.milestone,
               e.agent_type, e.phase, e.model_used, e.effort_level, e.duration_ms,
               e.input_tokens, e.output_tokens, e.cached_tokens, e.total_tokens, e.cost_usd, e.status
        FROM agent_executions e
        LEFT JOIN tasks t ON t.id = e.task_id
-       WHERE e.project_id = $1`,
+       WHERE e.project_id = $1
+       ORDER BY e.started_at ASC`,
       [project.id],
     );
 
@@ -465,10 +467,12 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
       runs: 0,
       durationMs: 0,
       inputTokens: 0,
+      uncachedInputTokens: 0,
       outputTokens: 0,
       cachedTokens: 0,
       totalTokens: 0,
       costUsd: 0,
+      cacheHitPct: 0,
     };
 
     type ModelBreakdown = {
@@ -534,22 +538,61 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
       map.set(model, cur);
     };
 
+    // Deduplicate cumulative usage reported by `codex exec resume` across executions in the same session_id
+    const codexSessionHighWater = new Map<
+      string,
+      { inTok: number; cachedTok: number; outTok: number; costUsd: number }
+    >();
+
     for (const row of rowsRes.rows) {
       const durationMs = Number(row.duration_ms || 0);
-      const inputTokens = Number(row.input_tokens || 0);
-      const outputTokens = Number(row.output_tokens || 0);
-      const cachedTokens = Number(row.cached_tokens || 0);
-      const totalTokens = Number(row.total_tokens || 0);
-      const costUsd = Number(row.cost_usd || 0);
+      let inputTokens = Number(row.input_tokens || 0);
+      let outputTokens = Number(row.output_tokens || 0);
+      let cachedTokens = Number(row.cached_tokens || 0);
+      let totalTokens = Number(row.total_tokens || 0);
+      let costUsd = Number(row.cost_usd || 0);
+
+      if (row.agent_type === 'codex' && row.session_id && inputTokens > 0) {
+        const prev = codexSessionHighWater.get(row.session_id);
+        if (prev && inputTokens >= prev.inTok && outputTokens >= prev.outTok) {
+          const dIn = Math.max(0, inputTokens - prev.inTok);
+          const dCached = Math.max(0, cachedTokens - prev.cachedTok);
+          const dOut = Math.max(0, outputTokens - prev.outTok);
+          const dCost = Math.max(0, costUsd - prev.costUsd);
+          codexSessionHighWater.set(row.session_id, {
+            inTok: inputTokens,
+            cachedTok: Math.max(prev.cachedTok, cachedTokens),
+            outTok: outputTokens,
+            costUsd: Math.max(prev.costUsd, costUsd),
+          });
+          inputTokens = dIn;
+          cachedTokens = dCached;
+          outputTokens = dOut;
+          totalTokens = dIn + dOut;
+          costUsd = dCost;
+        } else {
+          codexSessionHighWater.set(row.session_id, {
+            inTok: Math.max(prev?.inTok ?? 0, inputTokens),
+            cachedTok: Math.max(prev?.cachedTok ?? 0, cachedTokens),
+            outTok: Math.max(prev?.outTok ?? 0, outputTokens),
+            costUsd: Math.max(prev?.costUsd ?? 0, costUsd),
+          });
+        }
+      }
+
+      const uncachedInput =
+        row.agent_type === 'codex' ? Math.max(0, inputTokens - cachedTokens) : inputTokens;
+
       const model =
         row.model_used ||
         (row.agent_type === 'claude' ? project.claude_model || 'claude-default' : project.codex_model || 'codex-default');
       const milestone = row.milestone || (row.phase === 'refinement' ? 'Refinement' : 'Planning / Project');
-      const stats = { durationMs, totalTokens, inputTokens, outputTokens, costUsd };
+      const stats = { durationMs, totalTokens, inputTokens: uncachedInput, outputTokens, costUsd };
 
       totals.runs += 1;
       totals.durationMs += durationMs;
       totals.inputTokens += inputTokens;
+      totals.uncachedInputTokens += uncachedInput;
       totals.outputTokens += outputTokens;
       totals.cachedTokens += cachedTokens;
       totals.totalTokens += totalTokens;
@@ -604,6 +647,10 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
         byTaskMap.set(row.task_key, tk);
       }
     }
+
+    const totalAllInput = totals.uncachedInputTokens + totals.cachedTokens;
+    totals.cacheHitPct =
+      totalAllInput > 0 ? Math.round((totals.cachedTokens / totalAllInput) * 100) : 0;
 
     res.json({
       totals: { ...totals, costUsd: Number(totals.costUsd.toFixed(4)) },

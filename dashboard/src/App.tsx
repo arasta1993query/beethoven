@@ -250,7 +250,7 @@ export function App() {
         const incoming: ActivityItem[] = [];
         for (const line of lines) {
           for (const parsedItem of parseAgentLine(agent, line, ts, execId)) {
-            incoming.push(taskKey ? { ...parsedItem, taskKey } : parsedItem);
+            incoming.push({ ...parsedItem, executionId: execId, ...(taskKey ? { taskKey } : {}) });
           }
         }
         if (incoming.length > 0) {
