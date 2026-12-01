@@ -1,4 +1,5 @@
 import { spawn, execFile } from 'node:child_process';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,6 +16,63 @@ import {
 } from './types.js';
 
 const execFileAsync = promisify(execFile);
+
+/**
+ * Dynamically discovers installed developer SDK cache directories (Flutter, Dart pub-cache,
+ * .NET NuGet, npm/pnpm/yarn, Gradle, Cargo, Go) plus Beethoven's NVMe TMPDIR so Codex's
+ * `workspace-write` sandbox can run builds/tests directly without copying 2GB SDKs into /tmp.
+ */
+function detectWritableSdkCacheDirs(): string[] {
+  const home = os.homedir();
+  const candidates = new Set<string>([
+    ensureBeethovenTmpDirSync(),
+    process.env.PUB_CACHE || path.join(home, '.pub-cache'),
+    process.env.NUGET_PACKAGES || path.join(home, '.nuget'),
+    path.join(home, '.dotnet'),
+    path.join(home, '.npm'),
+    path.join(home, '.cache', 'pnpm'),
+    path.join(home, '.cache', 'yarn'),
+    process.env.GRADLE_USER_HOME || path.join(home, '.gradle'),
+    path.join(home, '.config', 'flutter'),
+    path.join(home, '.flutter-devtools'),
+    process.env.CARGO_HOME || path.join(home, '.cargo'),
+    path.join(home, 'go', 'pkg'),
+  ]);
+
+  // Dynamically locate Flutter SDK's bin/cache from PATH or FLUTTER_ROOT
+  if (process.env.FLUTTER_ROOT) {
+    candidates.add(path.join(process.env.FLUTTER_ROOT, 'bin', 'cache'));
+  }
+  const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  for (const dir of pathDirs) {
+    const flutterBin = path.join(dir, 'flutter');
+    try {
+      if (fsSync.existsSync(flutterBin)) {
+        const realBin = fsSync.realpathSync(flutterBin);
+        const cacheDir = path.join(path.dirname(realBin), 'cache');
+        candidates.add(cacheDir);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const existing: string[] = [];
+  for (const dir of candidates) {
+    try {
+      if (dir && fsSync.existsSync(dir)) {
+        existing.push(dir);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return existing;
+}
+
+function formatTomlStringArray(items: string[]): string {
+  return `[${items.map((s) => JSON.stringify(s)).join(',')}]`;
+}
 
 interface CodexQuotaCheck {
   exhausted: boolean;
@@ -147,6 +205,9 @@ export class CodexCliAdapter implements ICodexAdapter {
     const tmpDir = ensureBeethovenTmpDirSync();
     const env: NodeJS.ProcessEnv = {
       ...process.env,
+      CI: 'true',
+      FLUTTER_SUPPRESS_ANALYTICS: 'true',
+      DART_SUPPRESS_ANALYTICS: 'true',
       TMPDIR: tmpDir,
       TEMP: tmpDir,
       TMP: tmpDir,
@@ -231,11 +292,18 @@ export class CodexCliAdapter implements ICodexAdapter {
 
     const args: string[] = ['exec'];
     const model = options.model || config.defaultCodexModel;
+    const writableCacheDirs = options.readOnly ? [] : detectWritableSdkCacheDirs();
 
     if (options.resumeSessionId) {
       args.push('resume', '--json', '-o', lastMessageFile);
       if (!options.readOnly) {
         args.push('-c', 'sandbox_mode="workspace-write"', '-c', 'approval_policy="never"');
+        if (writableCacheDirs.length > 0) {
+          args.push(
+            '-c',
+            `sandbox_workspace_write.writable_roots=${formatTomlStringArray(writableCacheDirs)}`,
+          );
+        }
       }
       if (options.effort && ['low', 'medium', 'high'].includes(options.effort)) {
         args.push('-c', `model_reasoning_effort="${options.effort}"`);
@@ -254,6 +322,12 @@ export class CodexCliAdapter implements ICodexAdapter {
       } else {
         // --approve-for-me automatically enables the workspace-write sandbox
         args.push('--approve-for-me');
+        if (writableCacheDirs.length > 0) {
+          args.push(
+            '-c',
+            `sandbox_workspace_write.writable_roots=${formatTomlStringArray(writableCacheDirs)}`,
+          );
+        }
       }
       if (options.effort && ['low', 'medium', 'high'].includes(options.effort)) {
         args.push('-c', `model_reasoning_effort="${options.effort}"`);
