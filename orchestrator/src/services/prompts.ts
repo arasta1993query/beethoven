@@ -86,9 +86,9 @@ export function buildMultiMilestonePlanningPrompt(params: {
     '- Set each task\'s "milestoneKey" field to the exact milestoneKey it belongs to (e.g., "M2" or "M3").',
     '- Provide thorough, self-contained implementationPrompt instructions, concrete acceptanceCriteria, and valid verificationCommands for each task.',
     '- SMART QUOTA ROUTING: For every task, set optimal per-task model & effort fields to conserve 5-hour quota without hurting quality:',
-    '  * codexEffort: "low" for routine UI/CRUD/wiring/tests/config, "medium" for standard feature modules, "high" ONLY for complex concurrency/sync/engine/security logic.',
+    '  * codexEffort: "low" for routine UI/CRUD/wiring/tests/config, "medium" for complex feature/sync/security modules. Avoid "high" (it uses ~4x more quota and risks timeouts).',
     '  * reviewModel: "sonnet" for low/medium routine tasks (~5x cheaper), "opus" ONLY for high-complexity/security/core-architecture tasks.',
-    '  * reviewEffort: "low" for simple tasks, "medium" for standard/complex tasks, "high" only for critical security/data-integrity tasks.',
+    '  * reviewEffort: "low" for simple tasks, "medium" for standard/complex tasks.',
     '- Return strictly valid JSON matching the required schema.',
   ]
     .filter(Boolean)

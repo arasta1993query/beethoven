@@ -601,8 +601,8 @@ export class OrchestratorEngine {
     const inserted: TaskRow[] = [];
     for (const t of tasks) {
       const taskMilestone = t.milestoneKey || milestone;
-      const defaultCodexEffort =
-        t.estimatedComplexity === 'high' ? 'high' : t.estimatedComplexity === 'low' ? 'low' : 'medium';
+      const defaultCodexEffort = t.estimatedComplexity === 'high' ? 'medium' : 'low';
+      const cappedCodexEffort = t.codexEffort === 'high' ? 'medium' : (t.codexEffort ?? defaultCodexEffort);
       const defaultReviewModel = t.estimatedComplexity === 'high' ? 'opus' : 'sonnet';
       const defaultReviewEffort = t.estimatedComplexity === 'low' ? 'low' : 'medium';
       const res = await query<TaskRow>(
@@ -625,7 +625,7 @@ export class OrchestratorEngine {
           t.priority,
           t.estimatedComplexity,
           null,
-          t.codexEffort ?? defaultCodexEffort,
+          cappedCodexEffort,
           t.reviewModel ?? defaultReviewModel,
           t.reviewEffort ?? defaultReviewEffort,
           JSON.stringify(t.allowedFiles),
@@ -1739,7 +1739,7 @@ export class OrchestratorEngine {
               workingDir: worktreePath,
               prompt: fixPrompt,
               model: task.codex_model || project.codex_model,
-              effort: task.codex_effort || project.codex_effort || 'medium',
+              effort: 'low',
               tmpDir: taskTmpDir,
               resumeExternalSessionId: codexExternalId,
             });
@@ -1907,6 +1907,7 @@ export class OrchestratorEngine {
                 workingDir: worktreePath,
                 prompt: conflictPrompt,
                 model: project.codex_model,
+                effort: 'low',
               });
 
               if (conflictFixRes.status === 'rate_limited' || conflictFixRes.status === 'auth_expired') {
@@ -2052,6 +2053,7 @@ export class OrchestratorEngine {
                     failureSummary,
                   ].join('\n'),
                   model: project.codex_model,
+                  effort: 'low',
                 });
                 if (pmFixRes.status === 'rate_limited' || pmFixRes.status === 'auth_expired') {
                   await this.handleTaskAgentFailure(
