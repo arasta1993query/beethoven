@@ -95,7 +95,7 @@ export function parseAgentLine(
       return [
         {
           id: `${Date.now()}-${Math.random()}`,
-          itemKey: `codex-thinking-${executionId}-${parsed.turn_id || 'current'}`,
+          itemKey: `codex-thinking-${executionId}`,
           timestamp,
           agent,
           kind: 'thinking',
@@ -183,14 +183,19 @@ export function parseAgentLine(
       }
     }
     if (t === 'turn.completed') {
+      const u = parsed.usage || {};
+      const inK = typeof u.input_tokens === 'number' ? `${Math.round(u.input_tokens / 1000)}k` : '';
+      const outK = typeof u.output_tokens === 'number' ? `${Math.round(u.output_tokens / 1000)}k` : '';
+      const usageNote = inK || outK ? ` (in: ${inK || '0'}, out: ${outK || '0'})` : '';
       return [
         {
           id: `${Date.now()}-${Math.random()}`,
+          itemKey: `codex-thinking-${executionId}`,
           timestamp,
           agent,
           kind: 'state',
           status: 'done',
-          title: 'Codex turn completed',
+          title: `Codex turn completed${usageNote}`,
         },
       ];
     }
