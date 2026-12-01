@@ -340,6 +340,13 @@ export class OrchestratorEngine {
          VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
         [projectId, taskId, fromState, toState, reason, actor, JSON.stringify(metadata)],
       );
+      if (toState === 'COMPLETED' || toState === 'CANCELLED' || toState === 'SKIPPED') {
+        await client
+          .query(`UPDATE task_qa_threads SET active = 0, updated_at = NOW() WHERE task_id = $1`, [
+            taskId,
+          ])
+          .catch(() => {});
+      }
     });
 
     eventBus.emitEvent({
@@ -364,10 +371,17 @@ export class OrchestratorEngine {
     title: string;
     description: string;
     payload?: Record<string, unknown>;
+    questionScope?: 'new_topic' | 'same_thread';
+    routedDirectly?: boolean;
+    assignedToChatId?: string | null;
+    assignedToName?: string | null;
+    assignedByName?: string | null;
   }): Promise<string> {
     const res = await query<{ id: string }>(
-      `INSERT INTO human_approvals (project_id, task_id, gate_type, title, description, payload)
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+      `INSERT INTO human_approvals
+         (project_id, task_id, gate_type, title, description, payload,
+          question_scope, routed_directly, assigned_to_chat_id, assigned_to_name, assigned_by_name)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11)
        RETURNING id`,
       [
         params.projectId,
@@ -376,6 +390,11 @@ export class OrchestratorEngine {
         params.title,
         params.description,
         JSON.stringify(params.payload ?? {}),
+        params.questionScope ?? 'new_topic',
+        params.routedDirectly ? 1 : 0,
+        params.assignedToChatId ?? null,
+        params.assignedToName ?? null,
+        params.assignedByName ?? null,
       ],
     );
     const id = res.rows[0].id;
@@ -383,7 +402,14 @@ export class OrchestratorEngine {
       type: 'approval.created',
       projectId: params.projectId,
       taskId: params.taskId ?? undefined,
-      payload: { id, gateType: params.gateType, title: params.title },
+      payload: {
+        id,
+        gateType: params.gateType,
+        title: params.title,
+        questionScope: params.questionScope ?? 'new_topic',
+        routedDirectly: Boolean(params.routedDirectly),
+        assignedToChatId: params.assignedToChatId ?? null,
+      },
     });
     await notificationService.notify({
       projectId: params.projectId,
@@ -1488,14 +1514,49 @@ export class OrchestratorEngine {
                 ? task.verification_commands
                 : project.verification_commands,
           });
+          const guidanceRes = await query<{
+            human_response: string;
+            assigned_to_name: string | null;
+            draft_by_name: string | null;
+          }>(
+            `SELECT human_response, assigned_to_name, draft_by_name
+             FROM human_approvals
+             WHERE task_id = $1 AND status = 'approved' AND human_response IS NOT NULL AND TRIM(human_response) != ''
+             ORDER BY resolved_at ASC`,
+            [taskId],
+          );
+
+          const guidanceBlock =
+            guidanceRes.rows.length > 0
+              ? [
+                  '',
+                  '=== HUMAN GUIDANCE & APPROVED ANSWERS ===',
+                  ...guidanceRes.rows.map((g, idx) => {
+                    const who = g.draft_by_name || g.assigned_to_name;
+                    return `${idx + 1}. ${who ? `[Approved answer from specialist ${who}] ` : ''}${g.human_response}`;
+                  }),
+                  '',
+                  'HUMAN QUESTION ROUTING PROTOCOL (use ONLY if you are genuinely blocked by missing product/domain info):',
+                  '- If you have a follow-up question on the SAME topic for the SAME specialist who answered above, stop and output this exact line:',
+                  '  [NEED_HUMAN_FOLLOWUP: <your concise question>]',
+                  '- If you have a NEW unrelated question on a DIFFERENT topic/domain (so the Project Admin should decide who answers), stop and output this exact line:',
+                  '  [NEED_HUMAN_NEW: <your concise question>]',
+                ].join('\n')
+              : [
+                  '',
+                  'HUMAN QUESTION ROUTING PROTOCOL (use ONLY if genuinely blocked by missing product/domain requirements):',
+                  '- Output `[NEED_HUMAN_NEW: <your concise question>]` on its own line to pause and ask the Project Admin.',
+                ].join('\n');
+
           const implPrompt = codexExternalId
             ? [
-                `RESUME NOTICE: Your previous Codex session (${codexExternalId}) was paused mid-task (e.g. quota cooldown or restart).`,
-                `All files you already wrote in this worktree are intact. Run \`git status\` / \`git diff --stat\` first, do NOT redo completed work, and continue directly from where you stopped until all acceptance criteria and verification commands pass.`,
+                `RESUME NOTICE: Your previous Codex session (${codexExternalId}) was paused mid-task (e.g. quota cooldown, restart, or waiting for human answer).`,
+                `All files you already wrote in this worktree are intact. Run \`git status\` / \`git diff --stat\` first, do NOT redo completed work, apply any Human Guidance below, and continue directly until all acceptance criteria and verification commands pass.`,
+                guidanceBlock,
                 '',
                 baseImplPrompt,
               ].join('\n')
-            : baseImplPrompt;
+            : `${baseImplPrompt}\n${guidanceBlock}`;
 
           if (!codexSessionDbId) {
             const sessIns = await query<{ id: string }>(
@@ -1564,6 +1625,58 @@ export class OrchestratorEngine {
 
           if (implResult.status !== 'succeeded') {
             await this.handleTaskAgentFailure(projectId, taskId, 'IMPLEMENTING', 'codex', implResult);
+            return;
+          }
+
+          // Check if the agent explicitly paused to ask a human question ([NEED_HUMAN_FOLLOWUP: ...] or [NEED_HUMAN_NEW: ...])
+          const followMatch = implResult.textOutput.match(/\[NEED_HUMAN_FOLLOWUP:\s*([^\]]+)\]/i);
+          const newQMatch = implResult.textOutput.match(/\[NEED_HUMAN_NEW:\s*([^\]]+)\]/i);
+          if (followMatch || newQMatch) {
+            const isFollowUp = Boolean(followMatch);
+            const questionText = (followMatch?.[1] || newQMatch?.[1] || '').trim();
+            let stickyAssignee: {
+              assigned_chat_id: string;
+              assigned_name: string;
+              assigned_by_name: string;
+            } | null = null;
+
+            if (isFollowUp) {
+              const tRes = await query<{
+                assigned_chat_id: string;
+                assigned_name: string;
+                assigned_by_name: string;
+              }>(
+                `SELECT assigned_chat_id, assigned_name, assigned_by_name
+                 FROM task_qa_threads WHERE task_id = $1 AND active = 1`,
+                [taskId],
+              );
+              stickyAssignee = tRes.rows[0] ?? null;
+            }
+
+            await this.transitionTask(
+              projectId,
+              taskId,
+              'IMPLEMENTING',
+              'AWAITING_HUMAN',
+              isFollowUp && stickyAssignee
+                ? `Agent asked follow-up question (auto-routed to ${stickyAssignee.assigned_name})`
+                : 'Agent asked a human question',
+            );
+
+            await this.createApprovalGate({
+              projectId,
+              taskId,
+              gateType: 'human_intervention',
+              title: isFollowUp && stickyAssignee
+                ? `Follow-up question on ${task.task_key}`
+                : `Agent question on ${task.task_key}`,
+              description: questionText || implResult.textOutput.slice(-1200),
+              questionScope: isFollowUp && stickyAssignee ? 'same_thread' : 'new_topic',
+              routedDirectly: Boolean(isFollowUp && stickyAssignee),
+              assignedToChatId: stickyAssignee?.assigned_chat_id ?? null,
+              assignedToName: stickyAssignee?.assigned_name ?? null,
+              assignedByName: stickyAssignee?.assigned_by_name ?? null,
+            });
             return;
           }
         }
@@ -2544,6 +2657,7 @@ export class OrchestratorEngine {
     approvalId: string,
     decision: 'approved' | 'rejected',
     note?: string,
+    humanResponse?: string,
   ): Promise<void> {
     const res = await query<{
       id: string;
@@ -2552,10 +2666,14 @@ export class OrchestratorEngine {
       gate_type: string;
     }>(
       `UPDATE human_approvals
-       SET status = $1, resolution_note = $2, resolved_by = 'human', resolved_at = NOW()
-       WHERE id = $3 AND status = 'pending'
+       SET status = $1,
+           resolution_note = $2,
+           human_response = COALESCE($3, human_response),
+           resolved_by = 'human',
+           resolved_at = NOW()
+       WHERE id = $4 AND status = 'pending'
        RETURNING id, project_id, task_id, gate_type`,
-      [decision, note ?? null, approvalId],
+      [decision, note ?? null, humanResponse?.trim() || null, approvalId],
     );
     if (res.rowCount === 0) throw new Error('Pending approval not found');
     const approval = res.rows[0];
@@ -2564,7 +2682,7 @@ export class OrchestratorEngine {
       type: 'approval.resolved',
       projectId: approval.project_id,
       taskId: approval.task_id ?? undefined,
-      payload: { id: approvalId, decision, note },
+      payload: { id: approvalId, decision, note, humanResponse: humanResponse?.trim() || undefined },
     });
 
     if (approval.gate_type === 'plan_approval' && decision === 'approved') {

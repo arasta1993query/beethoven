@@ -1049,13 +1049,62 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
   });
 
   router.post('/approvals/:id/resolve', async (req, res) => {
-    const { decision, note } = req.body || {};
+    const { decision, note, humanResponse } = req.body || {};
     if (decision !== 'approved' && decision !== 'rejected') {
       res.status(400).json({ error: 'decision must be "approved" or "rejected"' });
       return;
     }
-    await engine.resolveApproval(req.params.id, decision, typeof note === 'string' ? note : undefined);
+    const cleanResponse =
+      typeof humanResponse === 'string' && humanResponse.trim() ? humanResponse.trim() : undefined;
+    await engine.resolveApproval(
+      req.params.id,
+      decision,
+      typeof note === 'string' ? note : undefined,
+      cleanResponse,
+    );
     res.json({ status: decision });
+  });
+
+  router.post('/approvals/:id/assign', async (req, res) => {
+    const { chatId } = req.body || {};
+    if (typeof chatId !== 'string' || !chatId.trim()) {
+      res.status(400).json({ error: 'chatId is required' });
+      return;
+    }
+    await telegramBotService.assignApprovalToMember({
+      approvalId: req.params.id,
+      targetChatId: chatId.trim(),
+      assignedByName: 'Dashboard Admin',
+      assignedByChatId: 'dashboard',
+      assignedByRole: 'system_admin',
+    });
+    res.json({ ok: true });
+  });
+
+  router.post('/approvals/:id/reclaim', async (req, res) => {
+    await telegramBotService.reclaimApproval({
+      approvalId: req.params.id,
+      actorName: 'Dashboard Admin',
+      actorChatId: 'dashboard',
+      actorRole: 'system_admin',
+    });
+    res.json({ ok: true });
+  });
+
+  router.post('/approvals/:id/clarify', async (req, res) => {
+    const { message } = req.body || {};
+    if (typeof message !== 'string' || !message.trim()) {
+      res.status(400).json({ error: 'message is required' });
+      return;
+    }
+    await telegramBotService.requestDraftClarification({
+      approvalId: req.params.id,
+      clarificationText: message.trim(),
+      actorName: 'Dashboard Admin',
+      actorChatId: 'dashboard',
+      actorRole: 'system_admin',
+    });
+    res.json({ ok: true });
   });
 
   // --- Notifications ---

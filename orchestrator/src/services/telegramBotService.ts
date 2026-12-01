@@ -88,7 +88,11 @@ type PendingInputMode =
   | { kind: 'council_note'; councilId: string; projectId: string }
   | { kind: 'council_rerefine'; councilId: string; projectId: string }
   | { kind: 'reject_approval'; approvalId: string; projectId: string }
-  | { kind: 'reject_request'; requestId: string; projectId: string };
+  | { kind: 'reject_request'; requestId: string; projectId: string }
+  | { kind: 'reply_approval'; approvalId: string; projectId: string }
+  | { kind: 'approval_draft'; approvalId: string; projectId: string }
+  | { kind: 'edit_draft'; approvalId: string; projectId: string }
+  | { kind: 'clarify_draft'; approvalId: string; projectId: string };
 
 const SETTING_ENABLED = 'telegram_enabled';
 const SETTING_BOT_TOKEN = 'telegram_bot_token';
@@ -577,6 +581,262 @@ export class TelegramBotService {
     return this.getProjectPermissions(projectId);
   }
 
+  // --- Approval Delegation, Reclaim & Clarification (shared by Dashboard & Telegram) ---
+
+  async assignApprovalToMember(params: {
+    approvalId: string;
+    targetChatId: string;
+    assignedByName: string;
+    assignedByChatId?: string;
+    assignedByRole?: string;
+  }): Promise<void> {
+    const aprRes = await query<any>(
+      `SELECT a.*, p.name AS project_name, t.task_key, t.title AS task_title
+       FROM human_approvals a
+       JOIN projects p ON p.id = a.project_id
+       LEFT JOIN tasks t ON t.id = a.task_id
+       WHERE a.id = $1 AND a.status = 'pending'`,
+      [params.approvalId],
+    );
+    const a = aprRes.rows[0];
+    if (!a) throw new Error('Pending approval not found');
+
+    const targetUser = await this.getUser(params.targetChatId);
+    if (!targetUser || targetUser.status !== 'approved') {
+      throw new Error('Selected Telegram member is not approved');
+    }
+    const targetRole = await this.getUserProjectRole(targetUser, a.project_id);
+    if (!targetRole) {
+      throw new Error('Selected Telegram member does not have access to this project');
+    }
+
+    const targetName = userDisplayName(targetUser);
+    await query(
+      `UPDATE human_approvals
+       SET assigned_to_chat_id = $1,
+           assigned_to_name = $2,
+           assigned_by_name = $3,
+           draft_response = NULL,
+           draft_by_chat_id = NULL,
+           draft_by_name = NULL,
+           draft_submitted_at = NULL
+       WHERE id = $4`,
+      [params.targetChatId, targetName, params.assignedByName, params.approvalId],
+    );
+
+    if (a.task_id) {
+      await query(
+        `INSERT INTO task_qa_threads (task_id, project_id, assigned_chat_id, assigned_name, assigned_by_name, topic_summary, active, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, 1, NOW())
+         ON CONFLICT (task_id) DO UPDATE
+           SET assigned_chat_id = excluded.assigned_chat_id,
+               assigned_name = excluded.assigned_name,
+               assigned_by_name = excluded.assigned_by_name,
+               topic_summary = excluded.topic_summary,
+               active = 1,
+               updated_at = NOW()`,
+        [
+          a.task_id,
+          a.project_id,
+          params.targetChatId,
+          targetName,
+          params.assignedByName,
+          String(a.title || '').slice(0, 200),
+        ],
+      );
+    }
+
+    await recordTelegramAudit({
+      projectId: a.project_id,
+      actorChatId: params.assignedByChatId || 'dashboard',
+      actorName: params.assignedByName,
+      actorRole: params.assignedByRole || 'dashboard_admin',
+      actionType: 'approval_assigned',
+      targetId: params.approvalId,
+      decision: 'executed',
+      content: `Assigned to ${targetName} (${targetRole})`,
+      metadata: { targetChatId: params.targetChatId, targetName, targetRole },
+    });
+
+    if (this.isConfigured()) {
+      await this.sendDelegatedQuestionToTeammate(a, params.targetChatId, false);
+    }
+  }
+
+  async reclaimApproval(params: {
+    approvalId: string;
+    actorName: string;
+    actorChatId?: string;
+    actorRole?: string;
+  }): Promise<void> {
+    const aprRes = await query<any>(
+      `SELECT id, project_id, task_id, title, assigned_to_chat_id, assigned_to_name
+       FROM human_approvals WHERE id = $1 AND status = 'pending'`,
+      [params.approvalId],
+    );
+    const a = aprRes.rows[0];
+    if (!a) throw new Error('Pending approval not found');
+
+    await query(
+      `UPDATE human_approvals
+       SET assigned_to_chat_id = NULL,
+           assigned_to_name = NULL,
+           assigned_by_name = NULL,
+           draft_response = NULL,
+           draft_by_chat_id = NULL,
+           draft_by_name = NULL,
+           draft_submitted_at = NULL
+       WHERE id = $1`,
+      [params.approvalId],
+    );
+
+    if (a.task_id) {
+      await query(
+        `UPDATE task_qa_threads SET active = 0, updated_at = NOW() WHERE task_id = $1`,
+        [a.task_id],
+      );
+    }
+
+    await recordTelegramAudit({
+      projectId: a.project_id,
+      actorChatId: params.actorChatId || 'dashboard',
+      actorName: params.actorName,
+      actorRole: params.actorRole || 'dashboard_admin',
+      actionType: 'approval_reclaimed',
+      targetId: params.approvalId,
+      decision: 'executed',
+      content: `Reclaimed from ${a.assigned_to_name || 'unassigned'}`,
+    });
+
+    if (this.isConfigured() && a.assigned_to_chat_id) {
+      await this.sendMessage(
+        a.assigned_to_chat_id,
+        `🔓 سوال «${a.title}» توسط ادمین (${params.actorName}) پس گرفته شد و دیگر نیازی به پاسخ شما نیست.`,
+      ).catch(() => {});
+    }
+  }
+
+  async requestDraftClarification(params: {
+    approvalId: string;
+    clarificationText: string;
+    actorName: string;
+    actorChatId?: string;
+    actorRole?: string;
+  }): Promise<void> {
+    const aprRes = await query<any>(
+      `SELECT a.*, p.name AS project_name
+       FROM human_approvals a
+       JOIN projects p ON p.id = a.project_id
+       WHERE a.id = $1 AND a.status = 'pending'`,
+      [params.approvalId],
+    );
+    const a = aprRes.rows[0];
+    if (!a) throw new Error('Pending approval not found');
+    const targetChatId = a.draft_by_chat_id || a.assigned_to_chat_id;
+    if (!targetChatId) throw new Error('No assigned teammate for this approval');
+
+    await query(
+      `UPDATE human_approvals SET draft_response = NULL, draft_submitted_at = NULL WHERE id = $1`,
+      [params.approvalId],
+    );
+
+    await recordTelegramAudit({
+      projectId: a.project_id,
+      actorChatId: params.actorChatId || 'dashboard',
+      actorName: params.actorName,
+      actorRole: params.actorRole || 'dashboard_admin',
+      actionType: 'approval_clarify',
+      targetId: params.approvalId,
+      decision: 'note',
+      content: params.clarificationText,
+    });
+
+    if (this.isConfigured()) {
+      await this.sendMessage(
+        targetChatId,
+        [
+          `↩️ درخواست شفاف‌سازی از طرف ادمین (${params.actorName})`,
+          `📁 پروژه: ${a.project_name}`,
+          `📝 موضوع: ${a.title}`,
+          '',
+          `💬 پیام ادمین:\n${params.clarificationText}`,
+        ].join('\n'),
+        [[{ text: '✍️ ارسال پاسخ اصلاح‌شده', callback_data: `apr:draft:${a.id}` }]],
+      ).catch(() => {});
+    }
+  }
+
+  private async sendDelegatedQuestionToTeammate(
+    a: any,
+    targetChatId: string,
+    isStickyFollowUp: boolean,
+  ): Promise<void> {
+    const lines = [
+      isStickyFollowUp
+        ? `🔗 سوال تکمیلی ایجنت (پیرو پاسخ قبلی شما)`
+        : `👤 سوال ایجنت به شما اساین شد (توسط ${a.assigned_by_name || 'ادمین'})`,
+      `📁 پروژه: ${a.project_name}`,
+      ...(a.task_key ? [`📌 تسک: ${a.task_key} — ${a.task_title || ''}`] : []),
+      `📝 عنوان: ${a.title}`,
+      '',
+      String(a.description || '').slice(0, 1800),
+      '',
+      'ℹ️ پاسخ شما ابتدا برای تایید به ادمین پروژه ارسال می‌شود و پس از تایید، به ایجنت تحویل داده می‌شود.',
+    ];
+    await this.sendMessage(targetChatId, lines.join('\n'), [
+      [{ text: '✍️ نوشتن پاسخ برای بررسی ادمین', callback_data: `apr:draft:${a.id}` }],
+    ]).catch((err) => {
+      logger.warn({ err, targetChatId }, 'Failed to send delegated question to teammate');
+    });
+  }
+
+  private async sendDraftReviewToAdmins(approvalId: string): Promise<void> {
+    const res = await query<any>(
+      `SELECT a.*, p.name AS project_name, t.task_key, t.title AS task_title
+       FROM human_approvals a
+       JOIN projects p ON p.id = a.project_id
+       LEFT JOIN tasks t ON t.id = a.task_id
+       WHERE a.id = $1 AND a.status = 'pending'`,
+      [approvalId],
+    );
+    const a = res.rows[0];
+    if (!a || !a.draft_response) return;
+
+    const lines = [
+      a.routed_directly === 1
+        ? `🔗 پیش‌نویس پاسخ هم‌تیمی (پیرو سوال قبلی — مستقیم برای ${a.draft_by_name || a.assigned_to_name} ارسال شده بود تا شما اسپم نشوید)`
+        : `📩 پیش‌نویس پاسخ هم‌تیمی آماده تایید است`,
+      `📁 پروژه: ${a.project_name}`,
+      ...(a.task_key ? [`📌 تسک: ${a.task_key} — ${a.task_title || ''}`] : []),
+      `📝 سوال: ${a.title}`,
+      `👤 پاسخ‌دهنده: ${a.draft_by_name || a.assigned_to_name || 'هم‌تیمی'}`,
+      '━━━━━━━━━━━━━━━━━━━━',
+      String(a.draft_response).slice(0, 2000),
+    ];
+
+    const buttons: TelegramInlineButton[][] = [
+      [
+        { text: '✅ تایید و ارسال به ایجنت', callback_data: `apr:ok_draft:${a.id}` },
+        { text: '✏️ ویرایش و ارسال', callback_data: `apr:edit_draft:${a.id}` },
+      ],
+      [
+        { text: '↩️ برگشت برای شفاف‌سازی', callback_data: `apr:clarify:${a.id}` },
+        { text: '❌ رد کردن', callback_data: `apr:no:${a.id}` },
+      ],
+    ];
+
+    const recipients = await this.getProjectExecutiveRecipients(a.project_id);
+    const refs: SentMessageRef[] = [];
+    for (const u of recipients) {
+      const msgId = await this.sendMessage(u.chat_id, lines.join('\n'), buttons).catch(() => null);
+      if (msgId) refs.push({ chatId: u.chat_id, messageId: msgId, baseText: lines.join('\n') });
+    }
+    if (refs.length > 0) {
+      const existing = this.approvalMessageRefs.get(approvalId) || [];
+      this.approvalMessageRefs.set(approvalId, [...existing, ...refs]);
+    }
+  }
+
   // --- Access Helpers ---
 
   private async getUser(chatId: string): Promise<TelegramUserRow | null> {
@@ -885,9 +1145,19 @@ export class TelegramBotService {
     const buttons: TelegramInlineButton[][] = [
       [
         { text: '✅ تایید و ادامه کار', callback_data: `apr:ok:${a.id}` },
+        { text: '✍️ پاسخ متنی به ایجنت', callback_data: `apr:reply:${a.id}` },
+      ],
+      [
+        { text: '👤 اساین به هم‌تیمی', callback_data: `apr:assign:${a.id}` },
         { text: '❌ رد کردن (با دلیل)', callback_data: `apr:no:${a.id}` },
       ],
     ];
+
+    // If auto-routed directly to a sticky teammate on the same thread, send ONLY to that teammate (zero admin spam!)
+    if (!targetChatId && a.routed_directly === 1 && a.assigned_to_chat_id) {
+      await this.sendDelegatedQuestionToTeammate(a, a.assigned_to_chat_id, true);
+      return;
+    }
 
     if (targetChatId) {
       const msgId = await this.sendMessage(targetChatId, text, canApprove ? buttons : undefined);
@@ -1193,6 +1463,90 @@ export class TelegramBotService {
 
     if (pending.kind === 'reject_request') {
       await this.finalizeWriteRequest(chatId, user, pending.requestId, 'rejected', text);
+      return;
+    }
+
+    if (pending.kind === 'reply_approval') {
+      const resMsg = await this.finalizeHumanApproval(
+        chatId,
+        user,
+        pending.approvalId,
+        'approved',
+        undefined,
+        text,
+      );
+      await this.sendMessage(chatId, `${resMsg}\nپاسخ شما برای ایجنت ارسال شد و تسک ادامه پیدا کرد.`);
+      return;
+    }
+
+    if (pending.kind === 'approval_draft') {
+      const aprRes = await query<any>(
+        `SELECT id, project_id, status, assigned_to_chat_id FROM human_approvals WHERE id = $1`,
+        [pending.approvalId],
+      );
+      const a = aprRes.rows[0];
+      if (!a || a.status !== 'pending' || a.assigned_to_chat_id !== chatId) {
+        await this.sendMessage(chatId, 'این سوال دیگر فعال یا به شما اساین نیست.');
+        return;
+      }
+      const authorName = userDisplayName(user);
+      await query(
+        `UPDATE human_approvals
+         SET draft_response = $1, draft_by_chat_id = $2, draft_by_name = $3, draft_submitted_at = NOW()
+         WHERE id = $4`,
+        [text, chatId, authorName, pending.approvalId],
+      );
+      await recordTelegramAudit({
+        projectId: a.project_id,
+        actorChatId: chatId,
+        actorName: authorName,
+        actorRole: role || 'readonly',
+        actionType: 'approval_draft',
+        targetId: pending.approvalId,
+        decision: 'note',
+        content: text,
+      });
+      await this.sendMessage(
+        chatId,
+        '✅ پاسخ شما ثبت و برای بررسی ادمین پروژه ارسال شد. پس از تایید ادمین به ایجنت تحویل داده می‌شود.',
+      );
+      await this.sendDraftReviewToAdmins(pending.approvalId);
+      return;
+    }
+
+    if (pending.kind === 'edit_draft') {
+      const resMsg = await this.finalizeHumanApproval(
+        chatId,
+        user,
+        pending.approvalId,
+        'approved',
+        'Edited teammate draft before sending to agent',
+        text,
+      );
+      await this.sendMessage(chatId, `${resMsg}\nپاسخ ویرایش‌شده برای ایجنت ارسال شد!`);
+      return;
+    }
+
+    if (pending.kind === 'clarify_draft') {
+      if (!isProjectExecutive(role)) {
+        await this.sendMessage(chatId, '🔒 فقط ادمین پروژه یا ادمین سیستم');
+        return;
+      }
+      try {
+        await this.requestDraftClarification({
+          approvalId: pending.approvalId,
+          clarificationText: text,
+          actorName: userDisplayName(user),
+          actorChatId: chatId,
+          actorRole: role!,
+        });
+        await this.sendMessage(chatId, '↩️ درخواست شفاف‌سازی برای هم‌تیمی ارسال شد.');
+      } catch (err) {
+        await this.sendMessage(
+          chatId,
+          `❌ خطا: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
     }
   }
 
@@ -1426,10 +1780,19 @@ export class TelegramBotService {
     approvalId: string,
     decision: 'approved' | 'rejected',
     reason?: string,
+    humanResponse?: string,
   ): Promise<string> {
     if (!this.engine) return 'خطای داخلی';
-    const aprRes = await query<{ project_id: string; status: string; title: string }>(
-      `SELECT project_id, status, title FROM human_approvals WHERE id = $1`,
+    const aprRes = await query<{
+      project_id: string;
+      status: string;
+      title: string;
+      draft_response: string | null;
+      draft_by_chat_id: string | null;
+      assigned_to_chat_id: string | null;
+    }>(
+      `SELECT project_id, status, title, draft_response, draft_by_chat_id, assigned_to_chat_id
+       FROM human_approvals WHERE id = $1`,
       [approvalId],
     );
     const apr = aprRes.rows[0];
@@ -1442,11 +1805,12 @@ export class TelegramBotService {
     }
 
     const actorName = userDisplayName(actor);
+    const finalResponse = humanResponse?.trim() || undefined;
     const note = reason
       ? `Resolved via Telegram by ${actorName} (${role}): ${reason}`
       : `Resolved via Telegram by ${actorName} (${role})`;
 
-    await this.engine.resolveApproval(approvalId, decision, note);
+    await this.engine.resolveApproval(approvalId, decision, note, finalResponse);
     await recordTelegramAudit({
       projectId: apr.project_id,
       actorChatId,
@@ -1455,16 +1819,26 @@ export class TelegramBotService {
       actionType: 'human_approval',
       targetId: approvalId,
       decision,
-      content: reason || apr.title,
+      content: finalResponse || reason || apr.title,
     });
 
     const refs = this.approvalMessageRefs.get(approvalId) || [];
     this.approvalMessageRefs.delete(approvalId);
     const footer =
       decision === 'approved'
-        ? `✅ تایید شد توسط ${actorName} (${role}) — کار ادامه پیدا کرد.`
+        ? `✅ تایید شد توسط ${actorName} (${role}) — کار ادامه پیدا کرد.${finalResponse ? `\n📝 پاسخ ارسالی: ${finalResponse.slice(0, 400)}` : ''}`
         : `❌ رد شد توسط ${actorName} (${role})${reason ? `\nدلیل: ${reason}` : ''}`;
     await this.lockAllSentCards(refs, footer);
+
+    const teammateChat = apr.draft_by_chat_id || apr.assigned_to_chat_id;
+    if (teammateChat && teammateChat !== actorChatId) {
+      await this.sendMessage(
+        teammateChat,
+        decision === 'approved'
+          ? `✅ پاسخ شما روی «${apr.title}» توسط ${actorName} تایید و برای ایجنت ارسال شد!`
+          : `❌ درخواست «${apr.title}» توسط ${actorName} رد شد.${reason ? `\nدلیل: ${reason}` : ''}`,
+      ).catch(() => {});
+    }
 
     return decision === 'approved' ? '✅ تایید شد' : '❌ رد شد';
   }
@@ -1571,9 +1945,11 @@ export class TelegramBotService {
       return;
     }
 
-    // Human Approval callbacks: apr:ok:<id> | apr:no:<id> | apr:no_now:<id>
+    // Human Approval callbacks: apr:ok | apr:reply | apr:assign | apr:to | apr:reclaim | apr:draft | apr:ok_draft | apr:edit_draft | apr:clarify | apr:no | apr:no_now
     if (data.startsWith('apr:')) {
-      const [, action, approvalId] = data.split(':');
+      const parts = data.split(':');
+      const action = parts[1];
+      const approvalId = parts[2];
       if (!approvalId) return;
 
       if (action === 'ok') {
@@ -1587,21 +1963,181 @@ export class TelegramBotService {
         await answer(resMsg);
         return;
       }
-      if (action === 'no') {
-        const aprRes = await query<{ project_id: string; status: string }>(
-          `SELECT project_id, status FROM human_approvals WHERE id = $1`,
+      if (action === 'draft') {
+        const aprRes = await query<{
+          project_id: string;
+          status: string;
+          assigned_to_chat_id: string | null;
+          title: string;
+        }>(
+          `SELECT project_id, status, assigned_to_chat_id, title FROM human_approvals WHERE id = $1`,
           [approvalId],
         );
         const apr = aprRes.rows[0];
-        if (!apr || apr.status !== 'pending') {
-          await answer('این مورد قبلاً تصمیم‌گیری شده است.');
+        if (!apr || apr.status !== 'pending' || apr.assigned_to_chat_id !== chatId) {
+          await answer('این سوال دیگر فعال یا به شما اساین نیست');
           return;
         }
-        const role = await this.getUserProjectRole(user, apr.project_id);
-        if (!isProjectExecutive(role)) {
-          await answer('🔒 فقط ادمین سیستم یا ادمین پروژه');
+        this.pendingInputByChat.set(chatId, {
+          kind: 'approval_draft',
+          approvalId,
+          projectId: apr.project_id,
+        });
+        await answer();
+        await this.sendMessage(
+          chatId,
+          `✍️ پاسخ خودت برای «${apr.title}» رو بنویس و بفرست (ابتدا برای تایید ادمین پروژه می‌ره):`,
+          [[{ text: '❌ لغو', callback_data: 'menu:cancel_input' }]],
+        );
+        return;
+      }
+
+      // All other approval actions require Project Admin or System Admin
+      const aprRes = await query<{
+        project_id: string;
+        status: string;
+        title: string;
+        draft_response: string | null;
+      }>(
+        `SELECT project_id, status, title, draft_response FROM human_approvals WHERE id = $1`,
+        [approvalId],
+      );
+      const apr = aprRes.rows[0];
+      if (!apr || apr.status !== 'pending') {
+        await answer('این مورد قبلاً تصمیم‌گیری شده است.');
+        return;
+      }
+      const role = await this.getUserProjectRole(user, apr.project_id);
+      if (!isProjectExecutive(role)) {
+        await answer('🔒 فقط ادمین سیستم یا ادمین پروژه');
+        return;
+      }
+
+      if (action === 'reply') {
+        this.pendingInputByChat.set(chatId, {
+          kind: 'reply_approval',
+          approvalId,
+          projectId: apr.project_id,
+        });
+        await answer();
+        await this.sendMessage(
+          chatId,
+          `✍️ پاسخ یا راهنمایی متنی خودت برای «${apr.title}» رو بنویس و بفرست (مستقیم به پرامپت ایجنت اضافه می‌شه و کار ادامه پیدا می‌کنه):`,
+          [[{ text: '❌ لغو', callback_data: 'menu:cancel_input' }]],
+        );
+        return;
+      }
+
+      if (action === 'assign') {
+        const members = await this.getProjectPermissions(apr.project_id);
+        const eligible = members.filter((m) => m.project_role !== 'none');
+        if (eligible.length === 0) {
+          await answer('هیچ عضوی روی این پروژه ثبت نشده است');
           return;
         }
+        await answer();
+        const btns: TelegramInlineButton[][] = eligible.map((m) => [
+          {
+            text: `👤 ${userDisplayName(m)} (${m.project_role})`,
+            callback_data: `apr:to:${approvalId}:${m.chat_id}`,
+          },
+        ]);
+        btns.push([{ text: '❌ انصراف', callback_data: 'menu:home' }]);
+        await this.sendMessage(
+          chatId,
+          `کدام هم‌تیمی به «${apr.title}» جواب بدهد؟ (حتی اعضای Read-Only هم می‌تونن پیش‌نویس جواب بفرستن و بعد شما تایید کنید):`,
+          btns,
+        );
+        return;
+      }
+
+      if (action === 'to') {
+        const targetChatId = parts[3];
+        if (!targetChatId) return;
+        try {
+          await this.assignApprovalToMember({
+            approvalId,
+            targetChatId,
+            assignedByName: userDisplayName(user),
+            assignedByChatId: chatId,
+            assignedByRole: role!,
+          });
+          await answer('✅ سوال به هم‌تیمی اساین شد');
+          await this.sendMessage(
+            chatId,
+            `✅ سوال «${apr.title}» به هم‌تیمی ارسال شد. به محض پاسخ دادن، پیش‌نویسش برای تایید شما می‌آید.`,
+            [[{ text: '🔓 پس‌گرفتن و پاسخ خودم', callback_data: `apr:reclaim:${approvalId}` }]],
+          );
+        } catch (err) {
+          await answer(err instanceof Error ? err.message.slice(0, 180) : 'خطا');
+        }
+        return;
+      }
+
+      if (action === 'reclaim') {
+        try {
+          await this.reclaimApproval({
+            approvalId,
+            actorName: userDisplayName(user),
+            actorChatId: chatId,
+            actorRole: role!,
+          });
+          await answer('🔓 سوال پس گرفته شد');
+          await this.sendApprovalCard(approvalId, chatId, true);
+        } catch (err) {
+          await answer(err instanceof Error ? err.message.slice(0, 180) : 'خطا');
+        }
+        return;
+      }
+
+      if (action === 'ok_draft') {
+        if (!apr.draft_response) {
+          await answer('پیش‌نویس پاسخی وجود ندارد');
+          return;
+        }
+        const resMsg = await this.finalizeHumanApproval(
+          chatId,
+          user,
+          approvalId,
+          'approved',
+          'Approved teammate draft',
+          apr.draft_response,
+        );
+        await answer(resMsg);
+        return;
+      }
+
+      if (action === 'edit_draft') {
+        this.pendingInputByChat.set(chatId, {
+          kind: 'edit_draft',
+          approvalId,
+          projectId: apr.project_id,
+        });
+        await answer();
+        await this.sendMessage(
+          chatId,
+          `✏️ متن نهایی و اصلاح‌شده‌ای که می‌خوای به ایجنت ارسال بشه رو بنویس و بفرست:\n\n(پیش‌نویس فعلی:\n${apr.draft_response || '—'})`,
+          [[{ text: '❌ لغو', callback_data: 'menu:cancel_input' }]],
+        );
+        return;
+      }
+
+      if (action === 'clarify') {
+        this.pendingInputByChat.set(chatId, {
+          kind: 'clarify_draft',
+          approvalId,
+          projectId: apr.project_id,
+        });
+        await answer();
+        await this.sendMessage(
+          chatId,
+          '↩️ سوال یا نکته شفاف‌سازی خودت رو بنویس تا دوباره برای هم‌تیمی ارسال بشه:',
+          [[{ text: '❌ لغو', callback_data: 'menu:cancel_input' }]],
+        );
+        return;
+      }
+
+      if (action === 'no') {
         this.pendingInputByChat.set(chatId, {
           kind: 'reject_approval',
           approvalId,
