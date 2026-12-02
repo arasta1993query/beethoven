@@ -5,6 +5,7 @@ import {
 } from '../features/projects/api/projectsApi';
 import type { ModelOptions } from '../features/system/api/systemApi';
 import { ProjectTelegramAccessCard } from '../features/telegram/components/ProjectTelegramAccessCard';
+import { DynamicProjectSettingsCard } from '../features/projects/components/DynamicProjectSettingsCard';
 
 export interface SettingsPageProps {
   project: any;
@@ -305,6 +306,12 @@ export function SettingsPage({
         Save Settings
       </button>
       </div>
+
+      <DynamicProjectSettingsCard
+        projectId={project.id}
+        projectName={project.name}
+        setBannerSuccess={setBannerSuccess}
+      />
 
       <ProjectTelegramAccessCard
         projectId={project.id}

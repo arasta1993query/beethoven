@@ -38,3 +38,41 @@ export function clarifyApprovalDraft(approvalId: string, message: string) {
     body: JSON.stringify({ message }),
   });
 }
+
+export interface HumanGuideMessage {
+  role: 'assistant' | 'user';
+  content: string;
+  action?: 'start' | 'next_step' | 'question' | 'summarize';
+  createdAt: string;
+}
+
+export interface HumanGuideSession {
+  id: string;
+  approval_id: string;
+  project_id: string;
+  task_id: string | null;
+  messages: HumanGuideMessage[];
+  final_summary: string | null;
+  status: 'active' | 'completed';
+}
+
+export function getHumanGuide(approvalId: string) {
+  return apiFetch<{ session: HumanGuideSession | null }>(`/approvals/${approvalId}/guide`);
+}
+
+export function startHumanGuide(approvalId: string) {
+  return apiFetch<{ session: HumanGuideSession }>(`/approvals/${approvalId}/guide/start`, {
+    method: 'POST',
+  });
+}
+
+export function replyHumanGuide(
+  approvalId: string,
+  action: 'next_step' | 'question' | 'summarize',
+  message?: string,
+) {
+  return apiFetch<{ session: HumanGuideSession }>(`/approvals/${approvalId}/guide/reply`, {
+    method: 'POST',
+    body: JSON.stringify({ action, message }),
+  });
+}

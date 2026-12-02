@@ -20,6 +20,8 @@ const JSON_COLUMNS = new Set([
   'verification_results',
   'payload',
   'estimated_scope',
+  'messages',
+  'schema_json',
 ]);
 
 const BOOLEAN_COLUMNS = new Set([

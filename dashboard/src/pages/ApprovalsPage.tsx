@@ -5,6 +5,7 @@ import {
   reclaimApproval,
   resolveApproval,
 } from '../features/approvals/api/approvalsApi';
+import { HumanActionGuidePanel } from '../features/approvals/components/HumanActionGuidePanel';
 import {
   getProjectTelegramPermissions,
   type ProjectTelegramMember,
@@ -121,6 +122,13 @@ export function ApprovalsPage({ approvals, busy, runAction }: ApprovalsPageProps
 
             {isPending && (
               <div style={{ marginTop: 12, display: 'grid', gap: 10 }}>
+                <HumanActionGuidePanel
+                  approvalId={a.id}
+                  onUseSummary={(summary) =>
+                    setReplyById((prev) => ({ ...prev, [a.id]: summary }))
+                  }
+                />
+
                 {a.assigned_to_chat_id && (
                   <div
                     className="card"

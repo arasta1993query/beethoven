@@ -24,6 +24,8 @@ import {
   type TaskDefinition,
 } from '../schemas/contracts.js';
 import { saveExecutionLogFile } from '../services/executionLogStore.js';
+import { issueBrokerToken, revokeBrokerToken } from '../services/brokerService.js';
+import { getAgentCapabilitiesContext } from '../services/projectSettingsService.js';
 import { eventBus, logger } from '../services/logger.js';
 import { extractUsageMetrics } from '../services/metricsExtractor.js';
 import { processRegistry } from '../services/processRegistry.js';
@@ -1618,15 +1620,42 @@ export class OrchestratorEngine {
                   '- Output `[NEED_HUMAN_NEW: <your concise question>]` on its own line to pause and ask the Project Admin.',
                 ].join('\n')) + humanPrereqBlock;
 
+          let capabilitiesBlock = '';
+          try {
+            const caps = await getAgentCapabilitiesContext(projectId);
+            const capLines: string[] = [];
+            if (Object.keys(caps.readableConfig).length > 0) {
+              capLines.push(
+                'Project Non-Secret Config:',
+                ...Object.entries(caps.readableConfig).map(([k, v]) => `- ${k}: ${v}`),
+              );
+            }
+            if (caps.readySshTargets.length > 0) {
+              capLines.push(
+                'Zero-Secret Remote SSH Targets (raw keys/secrets are NEVER exposed; use `beethoven-ops`):',
+                ...caps.readySshTargets.map(
+                  (t) => `- target="${t.name}" (scope: ${t.scope}) -> run via: beethoven-ops ssh ${t.name} "<command>"`,
+                ),
+                'Note: Production mutating commands automatically trigger a Human Approval Gate; never attempt to read ~/.ssh or printenv.',
+              );
+            }
+            if (capLines.length > 0) {
+              capabilitiesBlock = ['', '=== BEETHOVEN PROJECT CONFIG & ZERO-SECRET OPS ===', ...capLines].join('\n');
+            }
+          } catch {
+            // non-fatal
+          }
+
           const implPrompt = codexExternalId
             ? [
                 `RESUME NOTICE: Your previous Codex session (${codexExternalId}) was paused mid-task (e.g. quota cooldown, restart, or waiting for human answer).`,
                 `All files you already wrote in this worktree are intact. Run \`git status\` / \`git diff --stat\` first, do NOT redo completed work, apply any Human Guidance below, and continue directly until all acceptance criteria and verification commands pass.`,
                 guidanceBlock,
+                capabilitiesBlock,
                 '',
                 baseImplPrompt,
               ].join('\n')
-            : `${baseImplPrompt}\n${guidanceBlock}`;
+            : `${baseImplPrompt}\n${guidanceBlock}${capabilitiesBlock}`;
 
           if (!codexSessionDbId) {
             const sessIns = await query<{ id: string }>(
@@ -2956,6 +2985,17 @@ export class OrchestratorEngine {
     });
 
     const adapter = params.agentType === 'claude' ? this.claude : this.codex;
+    const brokerToken =
+      params.agentType === 'codex' && params.taskId
+        ? issueBrokerToken(params.projectId, params.taskId)
+        : null;
+    const extraEnv = brokerToken
+      ? {
+          BEETHOVEN_BROKER_URL: `http://127.0.0.1:${config.port}`,
+          BEETHOVEN_BROKER_TOKEN: brokerToken,
+        }
+      : undefined;
+
     const executeRun = () =>
       adapter.run({
         workingDir: params.workingDir,
@@ -2969,6 +3009,7 @@ export class OrchestratorEngine {
         readOnly: params.readOnly,
         allowedTools: params.allowedTools,
         tmpDir: params.tmpDir,
+        extraEnv,
         executionId,
         onSpawn: (pid, child) => {
           processRegistry.register({
@@ -3004,12 +3045,16 @@ export class OrchestratorEngine {
       });
 
     // Enforce maxConcurrentClaudeExecutions (default 1) for workstation resource safety
-    const result =
-      params.agentType === 'claude'
-        ? await this.claudeSemaphore.run(executeRun)
-        : await executeRun();
-
-    processRegistry.unregister(executionId);
+    let result: AgentExecutionResult;
+    try {
+      result =
+        params.agentType === 'claude'
+          ? await this.claudeSemaphore.run(executeRun)
+          : await executeRun();
+    } finally {
+      revokeBrokerToken(brokerToken);
+      processRegistry.unregister(executionId);
+    }
 
     // Save full prompt, stdout, stderr, and parsed output to an external JSON file
     // so SQLite stays compact and fast, keeping only log_file_path + compact prompt preview in DB.

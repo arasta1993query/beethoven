@@ -17,6 +17,22 @@ import { processRegistry } from '../services/processRegistry.js';
 import { assertAllowedRepoPath, slugify } from '../services/security.js';
 import { detectVerificationCommands } from '../services/stackDetector.js';
 import { getSystemSettings, updateSystemSettings } from '../services/systemSettingsService.js';
+import {
+  getHumanGuideSession,
+  replyHumanGuideSession,
+  startHumanGuideSession,
+} from '../services/humanGuideService.js';
+import {
+  discoverProjectSettingsSchema,
+  generateProjectSshKey,
+  getAgentCapabilitiesContext,
+  getProjectDynamicSettings,
+  saveProjectDynamicSettings,
+} from '../services/projectSettingsService.js';
+import {
+  executeBrokerSshCommand,
+  verifyBrokerToken,
+} from '../services/brokerService.js';
 import { listTelegramAudit } from '../services/telegramAuditService.js';
 import { telegramBotService } from '../services/telegramBotService.js';
 import type { OrchestratorEngine } from '../workflows/orchestratorEngine.js';
@@ -107,6 +123,53 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
       return;
     }
     res.status(401).json({ error: 'Invalid credentials' });
+  });
+
+  // --- Zero-Secret Ops Broker (authenticated ONLY by short-lived task-scoped broker tokens) ---
+  router.get('/broker/targets', async (req, res) => {
+    const auth = req.headers.authorization || '';
+    const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+    const session = verifyBrokerToken(token);
+    if (!session) {
+      res.status(401).json({ error: 'Invalid or expired broker token' });
+      return;
+    }
+    const ctx = await getAgentCapabilitiesContext(session.projectId);
+    res.json(ctx);
+  });
+
+  router.post('/broker/exec', async (req, res) => {
+    const auth = req.headers.authorization || '';
+    const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+    const session = verifyBrokerToken(token);
+    if (!session) {
+      res.status(401).json({ error: 'Invalid or expired broker token' });
+      return;
+    }
+    const { target, command } = req.body || {};
+    if (typeof target !== 'string' || !target.trim() || typeof command !== 'string' || !command.trim()) {
+      res.status(400).json({ error: 'target and command are required' });
+      return;
+    }
+    const result = await executeBrokerSshCommand({
+      projectId: session.projectId,
+      taskId: session.taskId,
+      targetName: target.trim(),
+      command: command.trim(),
+    });
+    if (result.policyDecision === 'require_approval') {
+      await engine.createApprovalGate({
+        projectId: session.projectId,
+        taskId: session.taskId,
+        gateType: 'security_gate',
+        title: `🔐 Production SSH Approval Required (${target.trim()})`,
+        description: `Agent requested a mutating command on production target "${target.trim()}":\n\n${command.trim()}\n\nApprove or execute manually, then report back.`,
+        payload: { brokerTarget: target.trim(), brokerCommand: command.trim() },
+      });
+      res.status(403).json(result);
+      return;
+    }
+    res.status(result.policyDecision === 'deny' ? 403 : 200).json(result);
   });
 
   // All routes below require authentication
@@ -1163,6 +1226,89 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
     }
     const detected = await detectVerificationCommands(project.repo_path);
     res.json(detected);
+  });
+
+  // --- Human Action Step-by-Step AI Guide ---
+  router.get('/approvals/:id/guide', async (req, res) => {
+    const session = await getHumanGuideSession(req.params.id);
+    res.json({ session });
+  });
+
+  router.post('/approvals/:id/guide/start', async (req, res) => {
+    const session = await startHumanGuideSession(req.params.id);
+    res.json({ session });
+  });
+
+  router.post('/approvals/:id/guide/reply', async (req, res) => {
+    const { action, message } = req.body || {};
+    if (action !== 'next_step' && action !== 'question' && action !== 'summarize') {
+      res.status(400).json({ error: 'action must be next_step, question, or summarize' });
+      return;
+    }
+    const session = await replyHumanGuideSession(req.params.id, {
+      action,
+      message: typeof message === 'string' ? message : undefined,
+    });
+    res.json({ session });
+  });
+
+  // --- Dynamic Project Settings, Encrypted Vault & SSH Keypair Generator ---
+  router.get('/projects/:id/dynamic-settings', async (req, res) => {
+    const data = await getProjectDynamicSettings(req.params.id);
+    res.json(data);
+  });
+
+  router.post('/projects/:id/dynamic-settings/discover', async (req, res) => {
+    await discoverProjectSettingsSchema(req.params.id);
+    const data = await getProjectDynamicSettings(req.params.id);
+    res.json(data);
+  });
+
+  router.patch('/projects/:id/dynamic-settings', async (req, res) => {
+    const { values } = req.body || {};
+    if (!values || typeof values !== 'object') {
+      res.status(400).json({ error: 'values object is required' });
+      return;
+    }
+    await saveProjectDynamicSettings(req.params.id, values as Record<string, string>);
+    const data = await getProjectDynamicSettings(req.params.id);
+    res.json(data);
+  });
+
+  router.post('/projects/:id/dynamic-settings/generate-ssh-key', async (req, res) => {
+    const { fieldKey } = req.body || {};
+    if (typeof fieldKey !== 'string' || !fieldKey.trim()) {
+      res.status(400).json({ error: 'fieldKey is required' });
+      return;
+    }
+    const generated = await generateProjectSshKey(req.params.id, fieldKey.trim());
+    const data = await getProjectDynamicSettings(req.params.id);
+    res.json({ ...generated, settings: data });
+  });
+
+  router.post('/projects/:id/dynamic-settings/test-ssh', async (req, res) => {
+    const { targetName } = req.body || {};
+    if (typeof targetName !== 'string' || !targetName.trim()) {
+      res.status(400).json({ error: 'targetName is required' });
+      return;
+    }
+    const result = await executeBrokerSshCommand({
+      projectId: req.params.id,
+      taskId: null,
+      targetName: targetName.trim(),
+      command: 'echo BEETHOVEN_SSH_OK && hostname && uname -sr',
+      timeoutMs: 20_000,
+      adminTest: true,
+    });
+    res.json(result);
+  });
+
+  router.get('/projects/:id/broker-audit', async (req, res) => {
+    const rows = await query(
+      `SELECT * FROM broker_audit_log WHERE project_id = $1 ORDER BY created_at DESC LIMIT 50`,
+      [req.params.id],
+    );
+    res.json({ logs: rows.rows });
   });
 
   router.get('/telegram/settings', async (_req, res) => {

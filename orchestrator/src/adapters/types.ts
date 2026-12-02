@@ -24,6 +24,7 @@ export interface AgentRunOptions {
   allowedTools?: string[];
   readOnly?: boolean;
   tmpDir?: string;
+  extraEnv?: Record<string, string>;
   timeoutMs?: number;
   executionId?: string;
   onStdout?: (chunk: string) => void;

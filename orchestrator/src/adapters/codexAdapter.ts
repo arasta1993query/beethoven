@@ -213,7 +213,7 @@ export class CodexCliAdapter implements ICodexAdapter {
     this.binaryPath = binaryPath || config.codexCliPath;
   }
 
-  private buildEnv(customTmpDir?: string): NodeJS.ProcessEnv {
+  private buildEnv(customTmpDir?: string, extraEnv?: Record<string, string>): NodeJS.ProcessEnv {
     const tmpDir = customTmpDir || ensureBeethovenTmpDirSync();
     const env: NodeJS.ProcessEnv = {
       ...process.env,
@@ -223,7 +223,12 @@ export class CodexCliAdapter implements ICodexAdapter {
       TMPDIR: tmpDir,
       TEMP: tmpDir,
       TMP: tmpDir,
+      ...(extraEnv || {}),
     };
+    // Never leak Beethoven admin credentials to spawned agents
+    delete env.BEETHOVEN_API_TOKEN;
+    delete env.DASHBOARD_ADMIN_PASSWORD;
+    delete env.DASHBOARD_ADMIN_USER;
     // Never automatically switch to paid API billing unless explicitly opted in.
     if (!config.useOpenAiApiKey) {
       delete env.OPENAI_API_KEY;
@@ -359,7 +364,7 @@ export class CodexCliAdapter implements ICodexAdapter {
 
       const child = spawn(this.binaryPath, args, {
         cwd: options.workingDir,
-        env: this.buildEnv(options.tmpDir),
+        env: this.buildEnv(options.tmpDir, options.extraEnv),
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       child.stdin.on('error', () => {
