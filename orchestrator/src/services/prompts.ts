@@ -206,6 +206,7 @@ export function buildClaudeReviewPrompt(params: {
   scopeViolations: string[];
   coveredTestScenarios?: CoveredTestsSummary[];
   postMergeRereview?: boolean;
+  humanGuidance?: string[];
 }): string {
   const verificationText = params.verification.results
     .map((r) => {
@@ -270,6 +271,18 @@ export function buildClaudeReviewPrompt(params: {
     'Previous Review History:',
     priorText,
     '',
+    params.humanGuidance && params.humanGuidance.length > 0
+      ? [
+          '=== HUMAN OWNER OVERRIDES / WAIVERS / GUIDANCE (AUTHORITATIVE) ===',
+          ...params.humanGuidance.map((g, idx) => `${idx + 1}. ${g}`),
+          '',
+          'IMPORTANT: The human project owner has explicitly issued the authoritative instruction(s) above.',
+          '- You MUST honor any human waiver, deferral, or exception above (e.g., deferring an unreachable external build/flavor or accepting the current diff base).',
+          '- Do NOT return "blocked", "human_review_required", or "rejected" again for any issue the human owner explicitly waived/deferred above.',
+          '- If all remaining non-waived acceptance criteria and code quality checks pass, return status: "approved" and mention any deferred follow-up in your summary so the documentation phase records it.',
+        ].join('\n')
+      : '',
+    '',
     includeInlineDiff
       ? `Git Diff (small change, inlined):\n\`\`\`diff\n${params.gitDiff}\n\`\`\``
       : 'Use Read, Glob, and Grep in this worktree to inspect the changed files directly (skip generated migration designer/snapshot boilerplate unless needed).',
@@ -289,6 +302,7 @@ export function buildClaudeDocsUpdatePrompt(params: {
   changedFiles: string[];
   docsPaths: string[];
   reviewSummary: string;
+  humanGuidance?: string[];
 }): string {
   return [
     `Task ${params.taskKey} ("${params.title}") has been APPROVED.`,
@@ -298,8 +312,15 @@ export function buildClaudeDocsUpdatePrompt(params: {
     `Task Description: ${params.description}`,
     `Approved Review Summary: ${params.reviewSummary}`,
     `Implemented Files: ${params.changedFiles.join(', ')}`,
+    ...(params.humanGuidance && params.humanGuidance.length > 0
+      ? [
+          '',
+          'Human Owner Decisions / Waivers / Deferred Items (MUST be recorded in the docs/roadmap):',
+          ...params.humanGuidance.map((g, idx) => `${idx + 1}. ${g}`),
+        ]
+      : []),
     '',
-    'Preserve existing documentation structure. Record progress, architectural decisions, or API changes accurately.',
+    'Preserve existing documentation structure. Record progress, architectural decisions, deferred items, or API changes accurately.',
     'Return strictly valid JSON matching the required schema.',
   ].join('\n');
 }

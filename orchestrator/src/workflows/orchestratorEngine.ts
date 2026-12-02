@@ -2394,10 +2394,21 @@ export class OrchestratorEngine {
       ]);
     }
 
-    const coveredTestScenarios = await extractCoveredTestScenarios(
-      params.worktreePath,
-      params.diffSnap.changedFiles,
-    );
+    const [coveredTestScenarios, humanGuidanceRes] = await Promise.all([
+      extractCoveredTestScenarios(params.worktreePath, params.diffSnap.changedFiles),
+      query<{ human_response: string; draft_by_name: string | null; assigned_to_name: string | null }>(
+        `SELECT human_response, draft_by_name, assigned_to_name
+         FROM human_approvals
+         WHERE task_id = $1 AND status = 'approved'
+           AND human_response IS NOT NULL AND TRIM(human_response) != ''
+         ORDER BY resolved_at ASC`,
+        [task.id],
+      ),
+    ]);
+    const humanGuidance = humanGuidanceRes.rows.map((g) => {
+      const who = g.draft_by_name || g.assigned_to_name;
+      return who ? `[Approved specialist answer from ${who}] ${g.human_response}` : g.human_response;
+    });
 
     const basePrompt = buildClaudeReviewPrompt({
       taskKey: task.task_key,
@@ -2412,6 +2423,7 @@ export class OrchestratorEngine {
       previousReviews: params.previousReviews,
       scopeViolations: params.scopeViolations,
       coveredTestScenarios,
+      humanGuidance,
     });
 
     // Retry once on malformed structured output
@@ -2532,6 +2544,14 @@ export class OrchestratorEngine {
     );
     const dbSessionId = sessIns.rows[0].id;
 
+    const docsGuidanceRes = await query<{ human_response: string }>(
+      `SELECT human_response
+       FROM human_approvals
+       WHERE task_id = $1 AND status = 'approved'
+         AND human_response IS NOT NULL AND TRIM(human_response) != ''
+       ORDER BY resolved_at ASC`,
+      [params.task.id],
+    );
     const prompt = buildClaudeDocsUpdatePrompt({
       taskKey: params.task.task_key,
       title: params.task.title,
@@ -2539,6 +2559,7 @@ export class OrchestratorEngine {
       changedFiles: params.changedFiles,
       docsPaths: params.project.docs_paths,
       reviewSummary: params.reviewSummary,
+      humanGuidance: docsGuidanceRes.rows.map((r) => r.human_response),
     });
 
     const result = await this.runTrackedAgent({
