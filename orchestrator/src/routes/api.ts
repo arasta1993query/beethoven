@@ -15,6 +15,7 @@ import { COUNCIL_ROLES, councilService } from '../services/councilService.js';
 import { readExecutionLogFile } from '../services/executionLogStore.js';
 import { processRegistry } from '../services/processRegistry.js';
 import { assertAllowedRepoPath, slugify } from '../services/security.js';
+import { detectVerificationCommands } from '../services/stackDetector.js';
 import { getSystemSettings, updateSystemSettings } from '../services/systemSettingsService.js';
 import { listTelegramAudit } from '../services/telegramAuditService.js';
 import { telegramBotService } from '../services/telegramBotService.js';
@@ -281,6 +282,10 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
 
     const slug = input.slug || `${slugify(input.name)}-${crypto.randomBytes(2).toString('hex')}`;
     const worktreeRoot = path.join(config.worktreeBaseDir, slug);
+    const effectiveVerificationCommands =
+      input.verificationCommands.length > 0
+        ? input.verificationCommands
+        : (await detectVerificationCommands(safeRepoPath)).commands;
 
     const ins = await query(
       `INSERT INTO projects (
@@ -311,7 +316,7 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
         input.codexEffort ?? 'medium',
         input.maxConcurrentWorkers,
         input.maxReviewAttempts,
-        JSON.stringify(input.verificationCommands),
+        JSON.stringify(effectiveVerificationCommands),
         input.allowedCommandPrefixes ? JSON.stringify(input.allowedCommandPrefixes) : null,
         input.gitPolicy ? JSON.stringify(input.gitPolicy) : null,
         input.docsPaths ? JSON.stringify(input.docsPaths) : null,
@@ -1137,6 +1142,27 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
       responseLanguage: typeof responseLanguage === 'string' ? responseLanguage : undefined,
     });
     res.json(settings);
+  });
+
+  router.post('/system/detect-verification', async (req, res) => {
+    const { repoPath } = req.body || {};
+    if (typeof repoPath !== 'string' || !repoPath.trim()) {
+      res.status(400).json({ error: 'repoPath is required' });
+      return;
+    }
+    const safePath = assertAllowedRepoPath(repoPath.trim());
+    const detected = await detectVerificationCommands(safePath);
+    res.json(detected);
+  });
+
+  router.post('/projects/:id/detect-verification', async (req, res) => {
+    const project = await engine.getProject(req.params.id);
+    if (!project) {
+      res.status(404).json({ error: 'Project not found' });
+      return;
+    }
+    const detected = await detectVerificationCommands(project.repo_path);
+    res.json(detected);
   });
 
   router.get('/telegram/settings', async (_req, res) => {

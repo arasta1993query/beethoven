@@ -1,5 +1,8 @@
 import { useState } from 'react';
-import { createProject } from '../features/projects/api/projectsApi';
+import {
+  createProject,
+  detectRepoVerificationCommands,
+} from '../features/projects/api/projectsApi';
 import { DiscoveredReposList } from '../features/projects/components/DiscoveredReposList';
 import type { ModelOptions } from '../features/system/api/systemApi';
 
@@ -26,7 +29,7 @@ export function NewProjectPage({
     devBranch: 'develop',
     claudeModel: '',
     codexModel: '',
-    verificationCommands: 'npm test',
+    verificationCommands: '',
     maxConcurrentWorkers: 2,
     maxReviewAttempts: 5,
     autoCommit: true,
@@ -40,7 +43,7 @@ export function NewProjectPage({
       <h3>Create or Register Local Project</h3>
       <DiscoveredReposList
         repos={discoveredRepos}
-        onSelectRepo={(repo) =>
+        onSelectRepo={(repo) => {
           setNewProj((prev) => ({
             ...prev,
             name: repo.name,
@@ -49,8 +52,18 @@ export function NewProjectPage({
               repo.currentBranch === 'main' || repo.currentBranch === 'master'
                 ? 'develop'
                 : repo.currentBranch,
-          }))
-        }
+          }));
+          detectRepoVerificationCommands(repo.repoPath)
+            .then((res) => {
+              if (res.commands.length > 0) {
+                setNewProj((prev) => ({
+                  ...prev,
+                  verificationCommands: res.commands.join('\n'),
+                }));
+              }
+            })
+            .catch(() => {});
+        }}
       />
       <div className="grid-2">
         <div className="field">
@@ -77,9 +90,30 @@ export function NewProjectPage({
           />
         </div>
         <div className="field">
-          <label>Verification Commands (one per line)</label>
+          <div className="row" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
+            <label style={{ marginBottom: 0 }}>Verification Commands (one per line)</label>
+            <button
+              type="button"
+              disabled={busy || !newProj.repoPath.trim()}
+              style={{ padding: '2px 8px', fontSize: 11.5 }}
+              onClick={() =>
+                runAction(async () => {
+                  const res = await detectRepoVerificationCommands(newProj.repoPath.trim());
+                  if (res.commands.length > 0) {
+                    setNewProj((prev) => ({
+                      ...prev,
+                      verificationCommands: res.commands.join('\n'),
+                    }));
+                  }
+                })
+              }
+            >
+              ✨ Auto-Detect
+            </button>
+          </div>
           <textarea
-            rows={2}
+            rows={3}
+            placeholder="Leave empty to auto-detect from repository stack..."
             value={newProj.verificationCommands}
             onChange={(e) => setNewProj({ ...newProj, verificationCommands: e.target.value })}
           />

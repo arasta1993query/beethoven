@@ -1702,6 +1702,9 @@ export class OrchestratorEngine {
             commands,
             allowedPrefixes: project.allowed_command_prefixes,
             tmpDir: taskTmpDir,
+            projectId,
+            taskId,
+            taskKey: task.task_key,
           });
           await query(
             `UPDATE tasks SET last_verification_results = $1::jsonb, updated_at = NOW() WHERE id = $2`,
@@ -2068,6 +2071,9 @@ export class OrchestratorEngine {
                         workingDir: worktreePath,
                         commands: verifyCmds,
                         allowedPrefixes: project.allowed_command_prefixes,
+                        projectId,
+                        taskId,
+                        taskKey: task.task_key,
                       })
                     : { allPassed: true, results: [] };
                 if (verif.allPassed) {
@@ -2160,6 +2166,9 @@ export class OrchestratorEngine {
             workingDir: project.repo_path,
             commands: finalCommands,
             allowedPrefixes: project.allowed_command_prefixes,
+            projectId,
+            taskId,
+            taskKey: task.task_key,
           });
 
           // Auto-fix post-merge integration failures via Codex (up to 2 attempts) before escalating to human
@@ -2213,6 +2222,9 @@ export class OrchestratorEngine {
                   workingDir: project.repo_path,
                   commands: finalCommands,
                   allowedPrefixes: project.allowed_command_prefixes,
+                  projectId,
+                  taskId,
+                  taskKey: task.task_key,
                 });
                 if (postMergeVerif.allPassed && gitPolicy.autoCommit) {
                   await gitService.commitWorktreeChanges(

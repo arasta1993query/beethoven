@@ -68,3 +68,22 @@ export function resumeProject(projectId: string) {
     method: 'POST',
   });
 }
+
+export interface DetectedVerificationResult {
+  stacks: string[];
+  commands: string[];
+}
+
+export function detectRepoVerificationCommands(repoPath: string) {
+  return apiFetch<DetectedVerificationResult>('/system/detect-verification', {
+    method: 'POST',
+    body: JSON.stringify({ repoPath }),
+  });
+}
+
+export function detectProjectVerificationCommands(projectId: string) {
+  return apiFetch<DetectedVerificationResult>(
+    `/projects/${encodeURIComponent(projectId)}/detect-verification`,
+    { method: 'POST' },
+  );
+}

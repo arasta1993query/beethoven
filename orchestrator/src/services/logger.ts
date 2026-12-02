@@ -18,7 +18,9 @@ export interface LiveEvent {
     | 'notification'
     | 'approval.created'
     | 'approval.resolved'
-    | 'project.updated';
+    | 'project.updated'
+    | 'verification.command'
+    | 'verification.summary';
   projectId?: string;
   taskId?: string;
   executionId?: string;

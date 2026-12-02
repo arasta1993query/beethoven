@@ -1,5 +1,8 @@
 import { useEffect, useState } from 'react';
-import { updateProjectSettings } from '../features/projects/api/projectsApi';
+import {
+  detectProjectVerificationCommands,
+  updateProjectSettings,
+} from '../features/projects/api/projectsApi';
 import type { ModelOptions } from '../features/system/api/systemApi';
 import { ProjectTelegramAccessCard } from '../features/telegram/components/ProjectTelegramAccessCard';
 
@@ -174,9 +177,34 @@ export function SettingsPage({
           </select>
         </div>
         <div className="field">
-          <label>Verification Commands (one per line)</label>
+          <div className="row" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
+            <label style={{ marginBottom: 0 }}>Verification Commands (one per line)</label>
+            <button
+              type="button"
+              disabled={busy}
+              style={{ padding: '2px 8px', fontSize: 11.5 }}
+              onClick={() =>
+                runAction(async () => {
+                  const res = await detectProjectVerificationCommands(project.id);
+                  if (res.commands.length > 0) {
+                    setEditProj((prev) => ({
+                      ...prev,
+                      verificationCommands: res.commands.join('\n'),
+                    }));
+                    setBannerSuccess(
+                      `Detected stacks: ${res.stacks.join(', ')} — filled ${res.commands.length} verification command(s). Click Save Settings to apply.`,
+                    );
+                  } else {
+                    setBannerSuccess('No standard test/build commands were auto-detected.');
+                  }
+                })
+              }
+            >
+              ✨ Auto-Detect from Repo
+            </button>
+          </div>
           <textarea
-            rows={3}
+            rows={4}
             value={editProj.verificationCommands}
             onChange={(e) => setEditProj({ ...editProj, verificationCommands: e.target.value })}
           />

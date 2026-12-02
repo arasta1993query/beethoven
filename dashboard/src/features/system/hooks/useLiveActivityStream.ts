@@ -64,6 +64,64 @@ export function useLiveActivityStream() {
         return;
       }
 
+      if (evt.type === 'verification.command') {
+        const p = (evt.payload || {}) as Record<string, unknown>;
+        const status = (p.status as 'running' | 'done' | 'error') || 'running';
+        const cmd = String(p.command || '');
+        const dur = p.durationMs ? `, ${Math.round(Number(p.durationMs) / 1000)}s` : '';
+        const suffix =
+          status === 'running'
+            ? ''
+            : status === 'done'
+              ? ` ✓ (exit 0${dur})`
+              : ` ✗ (exit ${p.exitCode ?? '?'}${dur})`;
+        const detail = [p.error ? `Error: ${p.error}` : '', String(p.output || '')]
+          .filter(Boolean)
+          .join('\n');
+        const taskKey =
+          (p.taskKey as string | undefined) ||
+          (evt.taskId ? taskKeyByIdRef.current[String(evt.taskId)] : undefined);
+
+        setActivityItems((prev) =>
+          mergeActivityItems(prev, [
+            {
+              id: String(p.itemKey || `${Date.now()}`),
+              itemKey: String(p.itemKey || ''),
+              taskKey,
+              timestamp: ts,
+              agent: 'system',
+              kind: 'command',
+              status,
+              title: `Verify: $ ${cmd}${suffix}`,
+              detail: detail || undefined,
+            },
+          ]),
+        );
+        return;
+      }
+
+      if (evt.type === 'verification.summary') {
+        const p = (evt.payload || {}) as Record<string, unknown>;
+        const allPassed = Boolean(p.allPassed);
+        const taskKey =
+          (p.taskKey as string | undefined) ||
+          (evt.taskId ? taskKeyByIdRef.current[String(evt.taskId)] : undefined);
+        setActivityItems((prev) => [
+          ...prev.slice(-200),
+          {
+            id: `${Date.now()}-${Math.random()}`,
+            taskKey,
+            timestamp: ts,
+            agent: 'system',
+            kind: 'message',
+            status: allPassed ? 'done' : 'error',
+            title: `Verification Summary → Sent to Claude (${allPassed ? 'ALL PASSED ✓' : 'FAILED ✗'})`,
+            detail: String(p.summaryText || ''),
+          },
+        ]);
+        return;
+      }
+
       setLiveLogs((prev) => [
         ...prev.slice(-150),
         `[${evt.type}] ${JSON.stringify(evt.payload)}`,

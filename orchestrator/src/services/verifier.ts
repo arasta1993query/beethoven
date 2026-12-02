@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { config } from '../config/env.js';
+import { eventBus } from './logger.js';
 import { redactSecrets, validateVerificationCommand } from './security.js';
 import { ensureBeethovenTmpDirSync } from './tmpManager.js';
 
@@ -26,13 +27,38 @@ export async function runVerificationCommands(params: {
   allowedPrefixes: string[];
   timeoutMs?: number;
   tmpDir?: string;
+  projectId?: string;
+  taskId?: string;
+  taskKey?: string;
 }): Promise<VerificationSummary> {
   const timeoutMs = params.timeoutMs ?? config.verificationTimeoutMs;
   const results: CommandVerificationResult[] = [];
+  const runTag = Date.now().toString(36);
 
+  let cmdIndex = 0;
   for (const rawCommand of params.commands) {
     const command = rawCommand.trim();
     if (!command) continue;
+    cmdIndex += 1;
+    const itemKey = `verify:${params.taskId || 'proj'}:${runTag}:${cmdIndex}`;
+
+    const emitCmd = (
+      status: 'running' | 'done' | 'error',
+      extra: { exitCode?: number | null; durationMs?: number; output?: string; error?: string },
+    ) => {
+      eventBus.emitEvent({
+        type: 'verification.command',
+        projectId: params.projectId,
+        taskId: params.taskId,
+        payload: {
+          itemKey,
+          taskKey: params.taskKey,
+          command,
+          status,
+          ...extra,
+        },
+      });
+    };
 
     const policy = validateVerificationCommand(command, params.allowedPrefixes);
     if (!policy.valid || !policy.parsed) {
@@ -46,8 +72,11 @@ export async function runVerificationCommands(params: {
         policyRejected: true,
         error: policy.reason,
       });
+      emitCmd('error', { exitCode: null, durationMs: 0, error: policy.reason });
       continue;
     }
+
+    emitCmd('running', { output: '' });
 
     const baseDir = path.resolve(params.workingDir);
     let combinedStdout = '';
@@ -56,6 +85,7 @@ export async function runVerificationCommands(params: {
     let lastExitCode: number | null = 0;
     let passed = true;
     let errorMsg: string | undefined;
+    let lastEmitMs = 0;
 
     for (const step of policy.parsed.steps) {
       const effectiveCwd = step.subdir ? path.resolve(baseDir, step.subdir) : baseDir;
@@ -65,7 +95,19 @@ export async function runVerificationCommands(params: {
         errorMsg = `Resolved subdirectory escapes worktree: ${step.subdir}`;
         break;
       }
-      const stepRes = await executeSafeCommand(step.command, effectiveCwd, timeoutMs, params.tmpDir);
+      const stepRes = await executeSafeCommand(
+        step.command,
+        effectiveCwd,
+        timeoutMs,
+        params.tmpDir,
+        (liveOut) => {
+          const now = Date.now();
+          if (now - lastEmitMs < 600) return;
+          lastEmitMs = now;
+          const preview = [combinedStdout, liveOut].filter(Boolean).join('\n').slice(-3000);
+          emitCmd('running', { output: redactSecrets(preview) });
+        },
+      );
       totalDurationMs += stepRes.durationMs;
       if (stepRes.stdout) combinedStdout += (combinedStdout ? '\n' : '') + stepRes.stdout;
       if (stepRes.stderr) combinedStderr += (combinedStderr ? '\n' : '') + stepRes.stderr;
@@ -76,6 +118,14 @@ export async function runVerificationCommands(params: {
         break;
       }
     }
+
+    const finalOut = [combinedStdout, combinedStderr].filter(Boolean).join('\n').slice(-4000);
+    emitCmd(passed ? 'done' : 'error', {
+      exitCode: lastExitCode,
+      durationMs: totalDurationMs,
+      output: finalOut,
+      error: errorMsg,
+    });
 
     results.push({
       command,
@@ -88,8 +138,33 @@ export async function runVerificationCommands(params: {
     });
   }
 
+  const allPassed = results.every((r) => r.passed);
+  if (results.length > 0) {
+    const summaryLines = results.map((r) => {
+      const header = `- \`${r.command}\`: ${r.passed ? 'PASS' : 'FAIL'} (exit=${r.exitCode}, ${Math.round(r.durationMs / 1000)}s)${
+        r.error ? ` ERROR: ${r.error}` : ''
+      }`;
+      if (r.passed) {
+        const tail = r.stdout.trim().split('\n').slice(-4).join('\n');
+        return tail ? `${header}\n  ${tail}` : header;
+      }
+      const errTail = [r.stdout.slice(-1200), r.stderr.slice(-1200)].filter(Boolean).join('\n');
+      return errTail ? `${header}\n${errTail}` : header;
+    });
+    eventBus.emitEvent({
+      type: 'verification.summary',
+      projectId: params.projectId,
+      taskId: params.taskId,
+      payload: {
+        taskKey: params.taskKey,
+        allPassed,
+        summaryText: summaryLines.join('\n'),
+      },
+    });
+  }
+
   return {
-    allPassed: results.every((r) => r.passed),
+    allPassed,
     results,
   };
 }
@@ -99,6 +174,7 @@ function executeSafeCommand(
   cwd: string,
   timeoutMs: number,
   customTmpDir?: string,
+  onOutput?: (combinedTail: string) => void,
 ): Promise<CommandVerificationResult> {
   const startedAt = Date.now();
   // Split command safely without shell metacharacters (already validated by policy)
@@ -135,11 +211,13 @@ function executeSafeCommand(
     child.stdout.on('data', (chunk: Buffer) => {
       stdout += chunk.toString('utf8');
       if (stdout.length > 64_000) stdout = stdout.slice(-64_000);
+      if (onOutput) onOutput([stdout.slice(-2000), stderr.slice(-1000)].filter(Boolean).join('\n'));
     });
 
     child.stderr.on('data', (chunk: Buffer) => {
       stderr += chunk.toString('utf8');
       if (stderr.length > 64_000) stderr = stderr.slice(-64_000);
+      if (onOutput) onOutput([stdout.slice(-2000), stderr.slice(-1000)].filter(Boolean).join('\n'));
     });
 
     child.on('error', (err) => {
