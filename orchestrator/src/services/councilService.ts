@@ -465,8 +465,9 @@ class CouncilService {
       });
     };
 
-    const sysSettings = await getSystemSettings();
-    const langDirective = buildLanguageDirective(sysSettings.responseLanguage);
+    // Agents research & debate internally in technical English; only human-facing Meeting Minutes use the configured communication language
+    const sysSettings = phase === 'minutes' ? await getSystemSettings() : null;
+    const langDirective = sysSettings ? buildLanguageDirective(sysSettings.responseLanguage) : '';
     const effectivePrompt = langDirective ? `${prompt}\n\n${langDirective}` : prompt;
 
     let result: AgentExecutionResult;

@@ -21,7 +21,10 @@ export function buildLanguageDirective(responseLanguage?: string | null): string
   if (code === 'en') {
     return 'COMMUNICATION LANGUAGE: Write all human-facing explanations, summaries, review feedback, meeting minutes, and questions in English.';
   }
-  return `COMMUNICATION LANGUAGE: Always communicate with the user and write all human-facing explanations, summaries, review feedback, meeting minutes, and questions in ${label}. Keep source code, file paths, symbol names, CLI commands, git commits, and JSON keys in technical English.`;
+  return [
+    `COMMUNICATION LANGUAGE: Write all human-facing responses, explanations, executive summaries, Meeting Minutes, and questions to the user in ${label}.`,
+    'CRITICAL — AGENT-TO-AGENT & TECHNICAL FIELDS MUST STAY IN ENGLISH: Keep all internal agent-to-agent instructions (`implementationPrompt`, `fixPrompt`, `acceptanceCriteria`, verification commands), source code, file paths, symbol names, git commits, and JSON keys strictly in concise technical English.',
+  ].join('\n');
 }
 
 export const CLAUDE_ARCHITECT_SYSTEM_PROMPT = `You are the Architect and Technical Lead in the Beethoven autonomous software development orchestrator.
