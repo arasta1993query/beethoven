@@ -53,15 +53,14 @@ export interface CliAuthStatus {
   details?: string;
 }
 
-export interface IClaudeAdapter {
+export interface IAgentProviderAdapter {
   run(options: AgentRunOptions): Promise<AgentExecutionResult>;
   checkAuthStatus(): Promise<CliAuthStatus>;
 }
 
-export interface ICodexAdapter {
-  run(options: AgentRunOptions): Promise<AgentExecutionResult>;
-  checkAuthStatus(): Promise<CliAuthStatus>;
-}
+export interface IClaudeAdapter extends IAgentProviderAdapter {}
+
+export interface ICodexAdapter extends IAgentProviderAdapter {}
 
 const RATE_LIMIT_PATTERNS = [
   /rate\s*limit/i,

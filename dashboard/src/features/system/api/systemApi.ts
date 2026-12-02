@@ -23,12 +23,86 @@ export function discoverLocalRepos() {
   return apiFetch<{ repos: any[] }>('/system/discover-repos').catch(() => ({ repos: [] }));
 }
 
+export type AgentProviderId = 'claude' | 'codex' | 'gemini' | 'antigravity' | 'opencode';
+
 export interface SystemSettings {
   responseLanguage: string;
+  autoResumeOnQuotaReset: boolean;
+  defaultArchitectProvider: AgentProviderId;
+  defaultImplementerProvider: AgentProviderId;
+  defaultReviewerProvider: AgentProviderId;
+  defaultDocsProvider: AgentProviderId;
+}
+
+export interface ProviderHealthEntry {
+  id: AgentProviderId;
+  displayName: string;
+  binary: string;
+  loginCommand: string;
+  apiKeyHint: string;
+  docsUrl: string;
+  capabilities: {
+    supportsSessionResume: boolean;
+    supportsNativeJsonSchema: boolean;
+    supportsReadOnly: boolean;
+    supportsEffort: boolean;
+  };
+  status: {
+    available: boolean;
+    authenticated: boolean;
+    method: string;
+    version: string;
+    details?: string;
+  };
+}
+
+export interface ProjectCostSummary {
+  projectId: string;
+  totalCostUsd: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalCachedTokens: number;
+  totalTokens: number;
+  executionCount: number;
+  budgetLimitUsd: number | null;
+  budgetCheckpointUsd: number | null;
+  budgetLastCheckpointUsd: number;
+  remainingBudgetUsd: number | null;
+  byMilestone: Array<{
+    milestone: string;
+    costUsd: number;
+    totalTokens: number;
+    executions: number;
+    taskCount: number;
+  }>;
+  byTask: Array<{
+    taskId: string;
+    taskKey: string;
+    title: string;
+    milestone: string;
+    status: string;
+    costUsd: number;
+    totalTokens: number;
+    executions: number;
+  }>;
+  byProvider: Array<{
+    provider: string;
+    costUsd: number;
+    totalTokens: number;
+    executions: number;
+  }>;
 }
 
 export function getAvailableModels() {
   return apiFetch<ModelOptions>('/system/models').catch(() => DEFAULT_MODEL_OPTIONS);
+}
+
+export function getProvidersHealth() {
+  return apiFetch<{ providers: ProviderHealthEntry[] }>('/system/providers');
+}
+
+export function getProjectCosts(projectId: string) {
+  return apiFetch<ProjectCostSummary>(`/projects/${projectId}/costs`);
 }
 
 export function getSystemSettings() {

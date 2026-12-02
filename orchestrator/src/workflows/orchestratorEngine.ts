@@ -1,11 +1,20 @@
 import crypto from 'node:crypto';
 import { ClaudeCliAdapter } from '../adapters/claudeAdapter.js';
 import { CodexCliAdapter } from '../adapters/codexAdapter.js';
+import {
+  type AgentProviderId,
+  AgentProviderRegistry,
+  normalizeProviderId,
+} from '../adapters/providerRegistry.js';
 import type {
   AgentExecutionResult,
   IClaudeAdapter,
   ICodexAdapter,
 } from '../adapters/types.js';
+import {
+  advanceBudgetCheckpoint,
+  evaluateProjectBudget,
+} from '../services/costService.js';
 import { config } from '../config/env.js';
 import { query, withTransaction } from '../db/pool.js';
 import { gitService } from '../git/gitService.js';
@@ -75,6 +84,13 @@ export interface ProjectRow {
   claude_effort: string | null;
   claude_docs_effort: string | null;
   codex_effort: string | null;
+  architect_provider?: AgentProviderId | null;
+  implementer_provider?: AgentProviderId | null;
+  reviewer_provider?: AgentProviderId | null;
+  docs_provider?: AgentProviderId | null;
+  budget_limit_usd?: number | null;
+  budget_checkpoint_usd?: number | null;
+  budget_last_checkpoint_usd?: number | null;
   auto_resume_at?: string | null;
   claude_cooldown_until?: string | null;
   codex_cooldown_until?: string | null;
@@ -168,6 +184,7 @@ class AsyncSemaphore {
 export class OrchestratorEngine {
   private readonly claude: IClaudeAdapter;
   private readonly codex: ICodexAdapter;
+  private readonly providerRegistry: AgentProviderRegistry;
   private readonly claudeSemaphore: AsyncSemaphore;
   private readonly instanceId: string;
   private pollTimer: NodeJS.Timeout | null = null;
@@ -195,8 +212,34 @@ export class OrchestratorEngine {
   constructor(deps?: { claude?: IClaudeAdapter; codex?: ICodexAdapter }) {
     this.claude = deps?.claude ?? new ClaudeCliAdapter();
     this.codex = deps?.codex ?? new CodexCliAdapter();
+    this.providerRegistry = new AgentProviderRegistry(this.claude, this.codex);
     this.claudeSemaphore = new AsyncSemaphore(Math.max(1, config.maxConcurrentClaudeExecutions));
     this.instanceId = `orch-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+  }
+
+  async checkAllProvidersHealth() {
+    return this.providerRegistry.checkAllHealth();
+  }
+
+  private resolveProviderForPhase(
+    project: ProjectRow | null,
+    phase: string,
+    fallbackSlot: 'claude' | 'codex',
+  ): AgentProviderId {
+    if (!project) return fallbackSlot;
+    if (phase === 'refinement' || phase === 'planning') {
+      return normalizeProviderId(project.architect_provider, 'claude');
+    }
+    if (phase === 'implementing' || phase === 'fixing') {
+      return normalizeProviderId(project.implementer_provider, 'codex');
+    }
+    if (phase === 'reviewing') {
+      return normalizeProviderId(project.reviewer_provider, 'claude');
+    }
+    if (phase === 'documentation') {
+      return normalizeProviderId(project.docs_provider, 'claude');
+    }
+    return fallbackSlot;
   }
 
   async checkAgentsHealth() {
@@ -1129,7 +1172,9 @@ export class OrchestratorEngine {
         );
       }
       const nowIso = new Date().toISOString();
+      const globalSettings = await getSystemSettings();
 
+      if (globalSettings.autoResumeOnQuotaReset) {
       // Clear expired per-agent cooldowns (Claude / Codex) and notify
       const expiredClaudeRes = await query<ProjectRow>(
         `SELECT * FROM projects WHERE claude_cooldown_until IS NOT NULL AND claude_cooldown_until <= $1`,
@@ -1221,6 +1266,7 @@ export class OrchestratorEngine {
           message: 'Scheduled quota reset timer elapsed. Continuing autonomous execution.',
         });
       }
+      } // end if (globalSettings.autoResumeOnQuotaReset)
 
       const projectsRes = await query<ProjectRow>(
         `SELECT * FROM projects WHERE status = 'ACTIVE'`,
@@ -2796,6 +2842,7 @@ export class OrchestratorEngine {
       project_id: string;
       task_id: string | null;
       gate_type: string;
+      payload: Record<string, unknown> | null;
     }>(
       `UPDATE human_approvals
        SET status = $1,
@@ -2804,7 +2851,7 @@ export class OrchestratorEngine {
            resolved_by = 'human',
            resolved_at = NOW()
        WHERE id = $4 AND status = 'pending'
-       RETURNING id, project_id, task_id, gate_type`,
+       RETURNING id, project_id, task_id, gate_type, payload`,
       [decision, note ?? null, humanResponse?.trim() || null, approvalId],
     );
     if (res.rowCount === 0) throw new Error('Pending approval not found');
@@ -2823,6 +2870,11 @@ export class OrchestratorEngine {
     }
 
     if (decision === 'approved') {
+      if (approval.payload?.isBudgetCheckpoint) {
+        await advanceBudgetCheckpoint(approval.project_id);
+        await this.resumeProject(approval.project_id);
+        return;
+      }
       if (approval.task_id) {
         const task = await this.getTask(approval.task_id);
         if (task?.executor === 'human') {
@@ -2984,7 +3036,8 @@ export class OrchestratorEngine {
       payload: { agentType: params.agentType, phase: params.phase, effort: resolvedEffort },
     });
 
-    const adapter = params.agentType === 'claude' ? this.claude : this.codex;
+    const providerId = this.resolveProviderForPhase(proj, params.phase, params.agentType);
+    const adapter = this.providerRegistry.getAdapter(providerId);
     const brokerToken =
       params.agentType === 'codex' && params.taskId
         ? issueBrokerToken(params.projectId, params.taskId)
@@ -3081,15 +3134,15 @@ export class OrchestratorEngine {
       logger.warn({ err, executionId }, 'Failed to write external execution log JSON');
     }
 
-    const usage = extractUsageMetrics(params.agentType, result.rawStdout, params.model);
+    const usage = extractUsageMetrics(providerId, result.rawStdout, params.model);
 
     await query(
       `UPDATE agent_executions
        SET status = $1, exit_code = $2, prompt = $3, raw_stdout = '', raw_stderr = '',
            parsed_output = $4::jsonb, duration_ms = $5, error_message = $6, log_file_path = $7,
            model_used = $8, input_tokens = $9, output_tokens = $10, cached_tokens = $11,
-           total_tokens = $12, cost_usd = $13, finished_at = NOW()
-       WHERE id = $14`,
+           total_tokens = $12, cost_usd = $13, provider = $14, finished_at = NOW()
+       WHERE id = $15`,
       [
         result.status,
         result.exitCode,
@@ -3104,9 +3157,67 @@ export class OrchestratorEngine {
         usage.cachedTokens,
         usage.totalTokens,
         usage.costUsd,
+        providerId,
         executionId,
       ],
     );
+
+    // Enforce per-project API cost guardrails (Hard Budget Limit & Spend Checkpoint Pause)
+    try {
+      const budget = await evaluateProjectBudget(params.projectId);
+      if (budget.action === 'hard_stop') {
+        const reason = `Hard budget limit reached ($${budget.totalCostUsd.toFixed(2)} / $${budget.limitUsd?.toFixed(2)}) — project paused`;
+        await query(
+          `UPDATE projects SET status = 'PAUSED', auto_resume_at = NULL, pause_reason = $1, updated_at = NOW() WHERE id = $2`,
+          [reason, params.projectId],
+        );
+        eventBus.emitEvent({
+          type: 'project.updated',
+          projectId: params.projectId,
+          payload: { status: 'PAUSED', autoResumeAt: null, pauseReason: reason },
+        });
+        await notificationService.notify({
+          projectId: params.projectId,
+          taskId: params.taskId,
+          eventType: 'budget_limit_reached',
+          severity: 'error',
+          title: `🛑 Budget limit reached — ${proj?.name || 'Project'} paused`,
+          message: reason,
+        });
+      } else if (budget.action === 'checkpoint_pause') {
+        const reason = `Spend checkpoint reached ($${budget.totalCostUsd.toFixed(2)} spent; checkpoint every $${budget.checkpointUsd?.toFixed(2)})`;
+        await query(
+          `UPDATE projects SET status = 'PAUSED', auto_resume_at = NULL, pause_reason = $1, updated_at = NOW() WHERE id = $2`,
+          [reason, params.projectId],
+        );
+        eventBus.emitEvent({
+          type: 'project.updated',
+          projectId: params.projectId,
+          payload: { status: 'PAUSED', autoResumeAt: null, pauseReason: reason },
+        });
+        const existingGate = await query<{ id: string }>(
+          `SELECT id FROM human_approvals WHERE project_id = $1 AND status = 'pending' AND title LIKE '💰 Budget Checkpoint%' LIMIT 1`,
+          [params.projectId],
+        );
+        if ((existingGate.rowCount ?? 0) === 0) {
+          await this.createApprovalGate({
+            projectId: params.projectId,
+            taskId: params.taskId,
+            gateType: 'human_intervention',
+            title: `💰 Budget Checkpoint ($${budget.totalCostUsd.toFixed(2)} spent)`,
+            description: `Project "${proj?.name || ''}" has spent $${budget.totalCostUsd.toFixed(2)} (checkpoint interval: $${budget.checkpointUsd?.toFixed(2)})${budget.limitUsd ? ` out of $${budget.limitUsd.toFixed(2)} hard limit` : ''}.\n\nApprove to continue execution for the next $${budget.checkpointUsd?.toFixed(2)} interval, or keep paused.`,
+            payload: {
+              isBudgetCheckpoint: true,
+              totalCostUsd: budget.totalCostUsd,
+              checkpointUsd: budget.checkpointUsd,
+              limitUsd: budget.limitUsd,
+            },
+          });
+        }
+      }
+    } catch (err) {
+      logger.warn({ err, projectId: params.projectId }, 'Budget evaluation failed');
+    }
 
     if (params.sessionId && result.sessionId) {
       await query(
@@ -3199,6 +3310,28 @@ export class OrchestratorEngine {
         hour: '2-digit',
         minute: '2-digit',
       });
+      const sysSettings = await getSystemSettings();
+      if (!sysSettings.autoResumeOnQuotaReset) {
+        const manualReason = `${agentType.toUpperCase()} quota limit reached — Auto-Resume is disabled. Resume manually when ready.`;
+        await query(
+          `UPDATE projects SET status = 'PAUSED', auto_resume_at = NULL, pause_reason = $1, updated_at = NOW() WHERE id = $2`,
+          [manualReason, projectId],
+        );
+        eventBus.emitEvent({
+          type: 'project.updated',
+          projectId,
+          payload: { status: 'PAUSED', autoResumeAt: null, pauseReason: manualReason },
+        });
+        await this.createApprovalGate({
+          projectId,
+          taskId,
+          gateType: 'rate_limit',
+          title: `${agentType.toUpperCase()} quota limit reached (Manual Resume Required)`,
+          description: `${manualReason}\n\nDetails: ${result.errorMessage || ''}`,
+        });
+        return;
+      }
+
       const pauseReason = `${agentType.toUpperCase()} quota limit reached — ${agentType} auto-resuming at ${localResetStr} (${resetInfo.rawHint ? `parsed: ${resetInfo.rawHint}` : '15m fallback'})`;
 
       if (taskId) {

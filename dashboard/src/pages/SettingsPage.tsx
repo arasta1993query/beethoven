@@ -6,6 +6,7 @@ import {
 import type { ModelOptions } from '../features/system/api/systemApi';
 import { ProjectTelegramAccessCard } from '../features/telegram/components/ProjectTelegramAccessCard';
 import { DynamicProjectSettingsCard } from '../features/projects/components/DynamicProjectSettingsCard';
+import { ProjectCostBudgetCard } from '../features/projects/components/ProjectCostBudgetCard';
 
 export interface SettingsPageProps {
   project: any;
@@ -306,6 +307,13 @@ export function SettingsPage({
         Save Settings
       </button>
       </div>
+
+      <ProjectCostBudgetCard
+        project={project}
+        busy={busy}
+        runAction={runAction}
+        setBannerSuccess={setBannerSuccess}
+      />
 
       <DynamicProjectSettingsCard
         projectId={project.id}

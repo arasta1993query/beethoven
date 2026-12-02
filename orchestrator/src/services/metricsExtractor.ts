@@ -35,11 +35,11 @@ function estimateCodexCostUsd(
 }
 
 export function extractUsageMetrics(
-  agentType: 'claude' | 'codex',
+  agentType: string,
   rawStdout: string,
   requestedModel?: string | null,
 ): UsageMetrics {
-  const fallbackModel = requestedModel || (agentType === 'claude' ? 'claude-default' : 'codex-default');
+  const fallbackModel = requestedModel || `${agentType}-default`;
   if (!rawStdout) {
     return {
       modelUsed: fallbackModel,

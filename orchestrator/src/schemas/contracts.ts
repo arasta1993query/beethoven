@@ -237,6 +237,12 @@ export const CreateProjectSchema = z.object({
   docsPaths: z.array(z.string()).optional(),
   autoApproveTaskGates: z.boolean().optional().default(true),
   responseLanguage: z.string().min(2).max(40).optional().default('auto'),
+  architectProvider: z.enum(['claude', 'codex', 'gemini', 'antigravity', 'opencode']).optional(),
+  implementerProvider: z.enum(['claude', 'codex', 'gemini', 'antigravity', 'opencode']).optional(),
+  reviewerProvider: z.enum(['claude', 'codex', 'gemini', 'antigravity', 'opencode']).optional(),
+  docsProvider: z.enum(['claude', 'codex', 'gemini', 'antigravity', 'opencode']).optional(),
+  budgetLimitUsd: z.number().min(0).nullable().optional(),
+  budgetCheckpointUsd: z.number().min(0).nullable().optional(),
   initializeGitIfMissing: z.boolean().optional().default(false),
 });
 

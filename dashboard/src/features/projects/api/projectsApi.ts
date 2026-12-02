@@ -19,20 +19,26 @@ export interface CreateProjectPayload {
 }
 
 export interface UpdateProjectSettingsPayload {
-  name: string;
-  devBranch: string;
-  claudeModel: string | null;
-  claudeDocsModel: string;
-  codexModel: string | null;
-  claudeEffort: string;
-  claudeDocsEffort: string;
-  codexEffort: string;
-  maxConcurrentWorkers: number;
-  maxReviewAttempts: number;
-  verificationCommands: string[];
-  gitPolicy: Record<string, unknown>;
-  autoApproveTaskGates: boolean;
+  name?: string;
+  devBranch?: string;
+  claudeModel?: string | null;
+  claudeDocsModel?: string;
+  codexModel?: string | null;
+  claudeEffort?: string;
+  claudeDocsEffort?: string;
+  codexEffort?: string;
+  maxConcurrentWorkers?: number;
+  maxReviewAttempts?: number;
+  verificationCommands?: string[];
+  gitPolicy?: Record<string, unknown>;
+  autoApproveTaskGates?: boolean;
   responseLanguage?: string;
+  architectProvider?: string;
+  implementerProvider?: string;
+  reviewerProvider?: string;
+  docsProvider?: string;
+  budgetLimitUsd?: number | null;
+  budgetCheckpointUsd?: number | null;
 }
 
 export function listProjects() {

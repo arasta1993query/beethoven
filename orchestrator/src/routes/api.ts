@@ -33,6 +33,7 @@ import {
   executeBrokerSshCommand,
   verifyBrokerToken,
 } from '../services/brokerService.js';
+import { getProjectCostSummary } from '../services/costService.js';
 import { listTelegramAudit } from '../services/telegramAuditService.js';
 import { telegramBotService } from '../services/telegramBotService.js';
 import type { OrchestratorEngine } from '../workflows/orchestratorEngine.js';
@@ -768,6 +769,18 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
     const claudeDocsModelVal = d.claudeDocsModel ? d.claudeDocsModel.trim() || null : null;
     const codexModelVal = d.codexModel ? d.codexModel.trim() || null : null;
 
+    const hasBudgetLimit = Object.prototype.hasOwnProperty.call(req.body || {}, 'budgetLimitUsd');
+    const hasBudgetCheckpoint = Object.prototype.hasOwnProperty.call(
+      req.body || {},
+      'budgetCheckpointUsd',
+    );
+    const budgetLimitVal =
+      typeof d.budgetLimitUsd === 'number' && d.budgetLimitUsd > 0 ? d.budgetLimitUsd : null;
+    const budgetCheckpointVal =
+      typeof d.budgetCheckpointUsd === 'number' && d.budgetCheckpointUsd > 0
+        ? d.budgetCheckpointUsd
+        : null;
+
     const result = await query(
       `UPDATE projects SET
         name = COALESCE($1, name),
@@ -787,8 +800,14 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
         docs_paths = COALESCE($18::jsonb, docs_paths),
         auto_approve_task_gates = COALESCE($19, auto_approve_task_gates),
         response_language = COALESCE($20, response_language),
+        architect_provider = COALESCE($21, architect_provider),
+        implementer_provider = COALESCE($22, implementer_provider),
+        reviewer_provider = COALESCE($23, reviewer_provider),
+        docs_provider = COALESCE($24, docs_provider),
+        budget_limit_usd = CASE WHEN $25 = 1 THEN $26 ELSE budget_limit_usd END,
+        budget_checkpoint_usd = CASE WHEN $27 = 1 THEN $28 ELSE budget_checkpoint_usd END,
         updated_at = NOW()
-       WHERE id = $21 RETURNING *`,
+       WHERE id = $29 RETURNING *`,
       [
         d.name ?? null,
         d.description ?? null,
@@ -810,6 +829,14 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
         d.docsPaths ? JSON.stringify(d.docsPaths) : null,
         typeof d.autoApproveTaskGates === 'boolean' ? (d.autoApproveTaskGates ? 1 : 0) : null,
         d.responseLanguage ?? null,
+        d.architectProvider ?? null,
+        d.implementerProvider ?? null,
+        d.reviewerProvider ?? null,
+        d.docsProvider ?? null,
+        hasBudgetLimit ? 1 : 0,
+        budgetLimitVal,
+        hasBudgetCheckpoint ? 1 : 0,
+        budgetCheckpointVal,
         req.params.id,
       ],
     );
@@ -1199,12 +1226,41 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
     res.json(settings);
   });
 
+  router.get('/system/providers', async (_req, res) => {
+    const providers = await engine.checkAllProvidersHealth();
+    res.json({ providers });
+  });
+
   router.patch('/system/settings', async (req, res) => {
-    const { responseLanguage } = req.body || {};
+    const {
+      responseLanguage,
+      autoResumeOnQuotaReset,
+      defaultArchitectProvider,
+      defaultImplementerProvider,
+      defaultReviewerProvider,
+      defaultDocsProvider,
+    } = req.body || {};
     const settings = await updateSystemSettings({
       responseLanguage: typeof responseLanguage === 'string' ? responseLanguage : undefined,
+      autoResumeOnQuotaReset:
+        typeof autoResumeOnQuotaReset === 'boolean' ? autoResumeOnQuotaReset : undefined,
+      defaultArchitectProvider:
+        typeof defaultArchitectProvider === 'string' ? (defaultArchitectProvider as any) : undefined,
+      defaultImplementerProvider:
+        typeof defaultImplementerProvider === 'string'
+          ? (defaultImplementerProvider as any)
+          : undefined,
+      defaultReviewerProvider:
+        typeof defaultReviewerProvider === 'string' ? (defaultReviewerProvider as any) : undefined,
+      defaultDocsProvider:
+        typeof defaultDocsProvider === 'string' ? (defaultDocsProvider as any) : undefined,
     });
     res.json(settings);
+  });
+
+  router.get('/projects/:id/costs', async (req, res) => {
+    const summary = await getProjectCostSummary(req.params.id);
+    res.json(summary);
   });
 
   router.post('/system/detect-verification', async (req, res) => {
