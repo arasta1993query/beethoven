@@ -179,6 +179,8 @@ export async function runProfileDryRun(proposed: Record<string, any>): Promise<{
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'beethoven-dryrun-'));
   try {
+    // Initialize an empty git repo in the dry-run temp dir so git-aware CLIs (e.g. codex, aider) pass trusted-repo checks
+    await execFileAsync('git', ['init', '-q'], { cwd: tmpDir, timeout: 5_000 }).catch(() => {});
     const res = await new Promise<{ code: number | null; stdout: string; stderr: string }>(
       (resolve) => {
         let stdout = '';
