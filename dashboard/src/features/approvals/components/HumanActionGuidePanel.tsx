@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  executeHumanGuideStep,
   getHumanGuide,
   replyHumanGuide,
   startHumanGuide,
@@ -56,6 +57,20 @@ export function HumanActionGuidePanel({
       }
     } catch (err: any) {
       setError(err?.message || 'AI Guide request failed');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleExecuteStep() {
+    setLoading(true);
+    setError('');
+    try {
+      const res = await executeHumanGuideStep(approvalId, input.trim() || undefined);
+      setSession(res.session);
+      setInput('');
+    } catch (err: any) {
+      setError(err?.message || 'Write-session step execution failed');
     } finally {
       setLoading(false);
     }
@@ -182,6 +197,21 @@ export function HumanActionGuidePanel({
                   onClick={() => handleReply('question')}
                 >
                   💬 Ask / Explain More
+                </button>
+                <button
+                  type="button"
+                  disabled={loading}
+                  style={{ borderColor: 'rgba(251, 191, 36, 0.5)', color: 'var(--yellow)' }}
+                  title="Opens a one-shot write-enabled AI session to execute ONLY this step (e.g. edit docs & git commit) and feeds the result back into this read-only guide."
+                  onClick={() => handleExecuteStep()}
+                >
+                  {loading ? (
+                    <>
+                      <span className="spinner" /> Executing...
+                    </>
+                  ) : (
+                    '⚡ Execute This Step in Repo (Write)'
+                  )}
                 </button>
                 <button
                   type="button"

@@ -18,6 +18,7 @@ import { assertAllowedRepoPath, slugify } from '../services/security.js';
 import { detectVerificationCommands } from '../services/stackDetector.js';
 import { getSystemSettings, updateSystemSettings } from '../services/systemSettingsService.js';
 import {
+  executeCurrentGuideStep,
   getHumanGuideSession,
   replyHumanGuideSession,
   startHumanGuideSession,
@@ -1483,6 +1484,15 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
       message: typeof message === 'string' ? message : undefined,
     });
     res.json({ session });
+  });
+
+  router.post('/approvals/:id/guide/execute-step', async (req, res) => {
+    const { message } = req.body || {};
+    const result = await executeCurrentGuideStep(
+      req.params.id,
+      typeof message === 'string' ? message : undefined,
+    );
+    res.json(result);
   });
 
   // --- Dynamic Project Settings, Encrypted Vault & SSH Keypair Generator ---

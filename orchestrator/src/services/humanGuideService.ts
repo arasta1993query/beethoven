@@ -7,7 +7,7 @@ import { getSystemSettings } from './systemSettingsService.js';
 export interface GuideMessage {
   role: 'assistant' | 'user';
   content: string;
-  action?: 'start' | 'next_step' | 'question' | 'summarize';
+  action?: 'start' | 'next_step' | 'question' | 'summarize' | 'execute_step';
   createdAt: string;
 }
 
@@ -256,4 +256,73 @@ export async function replyHumanGuideSession(
   );
 
   return updated.rows[0];
+}
+
+export async function executeCurrentGuideStep(
+  approvalId: string,
+  extraInstruction?: string,
+): Promise<{ session: HumanGuideSessionRow; executionSummary: string }> {
+  const session = await getHumanGuideSession(approvalId);
+  if (!session || !Array.isArray(session.messages) || session.messages.length === 0) {
+    throw new Error('AI Guide session has not been started yet');
+  }
+
+  const lastAssistantMsg = [...session.messages]
+    .reverse()
+    .find((m) => m.role === 'assistant');
+  if (!lastAssistantMsg) {
+    throw new Error('No current AI Guide step found to execute');
+  }
+
+  const projRes = await query<{ repo_path: string; name: string; claude_docs_model: string | null }>(
+    `SELECT repo_path, name, claude_docs_model FROM projects WHERE id = $1`,
+    [session.project_id],
+  );
+  const project = projRes.rows[0];
+  if (!project) throw new Error('Project not found');
+
+  const sysSettings = await getSystemSettings();
+  const langRule = buildLanguageDirective(sysSettings.responseLanguage);
+
+  const execPrompt = [
+    `You are a focused one-shot executor with WRITE access to repository "${project.name}".`,
+    langRule,
+    '',
+    'The user explicitly approved executing ONLY the following step from the Step-by-Step Human Action Guide:',
+    '=== STEP TO EXECUTE ===',
+    lastAssistantMsg.content,
+    ...(extraInstruction?.trim()
+      ? ['', '=== ADDITIONAL USER INSTRUCTION ===', extraInstruction.trim()]
+      : []),
+    '',
+    'STRICT SAFETY RULES:',
+    '- Execute ONLY the exact file edits / git commands requested in the step above (e.g. updating docs/decisions.md and committing).',
+    '- Do NOT modify unrelated source code, do NOT run destructive git commands (no force push, no reset --hard), and do NOT touch files the step explicitly forbids.',
+    '- At the end, report concisely: which file(s) were changed, the commit hash (if committed), and any verification output.',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const execResult = await claudeAdapter.run({
+    workingDir: project.repo_path,
+    prompt: execPrompt,
+    model: project.claude_docs_model || 'sonnet',
+    effort: 'medium',
+    readOnly: false,
+    timeoutMs: 240_000,
+  });
+
+  if (execResult.status !== 'succeeded') {
+    throw new Error(execResult.errorMessage || `Step execution failed (${execResult.status})`);
+  }
+
+  const executionSummary = execResult.textOutput.trim();
+
+  // Feed the execution result right back into the read-only AI Guide session as a completed step!
+  const updatedSession = await replyHumanGuideSession(approvalId, {
+    action: 'next_step',
+    message: `⚡ [Executed automatically in a write-enabled session]\n${executionSummary}`,
+  });
+
+  return { session: updatedSession, executionSummary };
 }

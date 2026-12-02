@@ -76,3 +76,13 @@ export function replyHumanGuide(
     body: JSON.stringify({ action, message }),
   });
 }
+
+export function executeHumanGuideStep(approvalId: string, message?: string) {
+  return apiFetch<{ session: HumanGuideSession; executionSummary: string }>(
+    `/approvals/${approvalId}/guide/execute-step`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ message }),
+    },
+  );
+}
