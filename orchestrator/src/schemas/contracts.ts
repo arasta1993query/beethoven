@@ -18,6 +18,8 @@ export const TaskDefinitionSchema = z.object({
   acceptanceCriteria: z.array(z.string().min(1)).min(1),
   verificationCommands: z.array(z.string().min(1)).default([]),
   requiresHumanApproval: z.boolean().default(false),
+  executor: z.enum(['codex', 'human']).default('codex'),
+  humanChecklist: z.array(z.string().min(1)).default([]),
 });
 
 export type TaskDefinition = z.infer<typeof TaskDefinitionSchema>;
@@ -155,6 +157,8 @@ export const PLAN_JSON_SCHEMA = {
           acceptanceCriteria: { type: 'array', items: { type: 'string' } },
           verificationCommands: { type: 'array', items: { type: 'string' } },
           requiresHumanApproval: { type: 'boolean' },
+          executor: { type: 'string', enum: ['codex', 'human'] },
+          humanChecklist: { type: 'array', items: { type: 'string' } },
         },
       },
     },

@@ -12,6 +12,7 @@ const JSON_COLUMNS = new Set([
   'dependencies',
   'allowed_files',
   'acceptance_criteria',
+  'human_checklist',
   'last_verification_results',
   'parsed_output',
   'issues',

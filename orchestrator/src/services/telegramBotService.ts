@@ -958,6 +958,7 @@ export class TelegramBotService {
       commands: [
         { command: 'menu', description: 'منوی اصلی کنترل Beethoven' },
         { command: 'status', description: 'وضعیت مایلستون، تسک‌ها و سهمیه ایجنت‌ها' },
+        { command: 'my_tasks', description: 'کارهای انسانی (Human Action Tasks) منتظر' },
         { command: 'approvals', description: 'تاییدهای انسانی منتظر' },
         { command: 'pause', description: 'توقف پروژه (یا ارسال درخواست توقف)' },
         { command: 'resume', description: 'ادامه پروژه (یا ارسال درخواست ادامه)' },
@@ -1132,11 +1133,14 @@ export class TelegramBotService {
     const a = res.rows[0];
     if (!a || a.status !== 'pending') return;
 
+    const isHumanAction = Boolean(a.payload?.isHumanActionTask);
     const text = [
-      `🛑 تایید انسانی لازم است (Human Approval)`,
+      isHumanAction
+        ? `📋 کار انسانی مورد نیاز (Human Action Task)`
+        : `🛑 تایید انسانی لازم است (Human Approval)`,
       `📁 پروژه: ${a.project_name}`,
       ...(a.task_key ? [`📌 تسک: ${a.task_key} — ${a.task_title || ''}`] : []),
-      `🔖 نوع: ${a.gate_type}`,
+      ...(isHumanAction ? [`👤 مجری: انسان (Human)`] : [`🔖 نوع: ${a.gate_type}`]),
       `📝 عنوان: ${a.title}`,
       '',
       String(a.description || '').slice(0, 1800),
@@ -1144,8 +1148,14 @@ export class TelegramBotService {
 
     const buttons: TelegramInlineButton[][] = [
       [
-        { text: '✅ تایید و ادامه کار', callback_data: `apr:ok:${a.id}` },
-        { text: '✍️ پاسخ متنی به ایجنت', callback_data: `apr:reply:${a.id}` },
+        {
+          text: isHumanAction ? '✅ انجام شد (تکمیل تسک)' : '✅ تایید و ادامه کار',
+          callback_data: `apr:ok:${a.id}`,
+        },
+        {
+          text: isHumanAction ? '✍️ ثبت نتیجه و تکمیل' : '✍️ پاسخ متنی به ایجنت',
+          callback_data: `apr:reply:${a.id}`,
+        },
       ],
       [
         { text: '👤 اساین به هم‌تیمی', callback_data: `apr:assign:${a.id}` },
@@ -1358,6 +1368,10 @@ export class TelegramBotService {
         break;
       case '/approvals':
         await this.sendPendingApprovals(chatId, user);
+        break;
+      case '/my_tasks':
+      case '/my-tasks':
+        await this.sendHumanActionTasks(chatId, user);
         break;
       case '/pause':
         await this.handlePauseResumeAction(chatId, user, 'pause');
@@ -1872,6 +1886,11 @@ export class TelegramBotService {
     if (data === 'menu:approvals') {
       await answer();
       await this.sendPendingApprovals(chatId, user);
+      return;
+    }
+    if (data === 'menu:my_tasks') {
+      await answer();
+      await this.sendHumanActionTasks(chatId, user);
       return;
     }
     if (data === 'menu:projects') {
@@ -2421,6 +2440,16 @@ export class TelegramBotService {
       [proj.id],
     );
     const pendingCount = Number(pendingRes.rows[0]?.cnt || 0);
+    const humanTaskRes = await query<{ cnt: number }>(
+      `SELECT COUNT(*) as cnt
+       FROM human_approvals a
+       LEFT JOIN tasks t ON t.id = a.task_id
+       WHERE a.status = 'pending'
+         AND a.project_id = $1
+         AND (t.executor = 'human' OR a.assigned_to_chat_id = $2)`,
+      [proj.id, chatId],
+    );
+    const humanTaskCount = Number(humanTaskRes.rows[0]?.cnt || 0);
     const activeProcs = processRegistry.listActive().length;
     const notifyOn = user.notifications_enabled === 1;
     const mutedAll = user.is_admin === 1 && user.mute_all === 1;
@@ -2430,6 +2459,7 @@ export class TelegramBotService {
       `📁 پروژه انتخاب‌شده: ${proj.name} (${proj.status})`,
       `👤 نقش شما روی این پروژه: ${roleLabelFa(access)}`,
       `⚡ ایجنت‌های فعال الان: ${activeProcs}`,
+      `📋 کارهای انسانی منتظر: ${humanTaskCount}`,
       `🛑 تاییدهای انسانی منتظر این پروژه: ${pendingCount}`,
       `🔔 اعلان‌های شخصی شما: ${mutedAll ? '🔇 سکوت کامل (Mute All)' : notifyOn ? 'روشن' : 'خاموش'}`,
     ].join('\n');
@@ -2440,6 +2470,12 @@ export class TelegramBotService {
         {
           text: isExec ? `✅ تاییدها (${pendingCount})` : `👀 تاییدها (${pendingCount})`,
           callback_data: 'menu:approvals',
+        },
+      ],
+      [
+        {
+          text: `📋 کارهای انسانی (${humanTaskCount})`,
+          callback_data: 'menu:my_tasks',
         },
       ],
     ];
@@ -2649,6 +2685,39 @@ export class TelegramBotService {
     }
     for (const row of res.rows) {
       await this.sendApprovalCard(row.id, chatId, canApprove);
+    }
+  }
+
+  private async sendHumanActionTasks(chatId: string, user: TelegramUserRow): Promise<void> {
+    const active = await this.getActiveProjectForUser(user);
+    if (!active) {
+      await this.sendNoProjectAccess(chatId);
+      return;
+    }
+    const { project: proj, access } = active;
+    const canApprove = isProjectExecutive(access);
+
+    const res = await query<{ id: string; assigned_to_chat_id: string | null }>(
+      `SELECT a.id, a.assigned_to_chat_id
+       FROM human_approvals a
+       LEFT JOIN tasks t ON t.id = a.task_id
+       WHERE a.status = 'pending'
+         AND a.project_id = $1
+         AND (t.executor = 'human' OR a.assigned_to_chat_id = $2)
+       ORDER BY a.created_at ASC
+       LIMIT 10`,
+      [proj.id, chatId],
+    );
+    if (res.rows.length === 0) {
+      await this.sendMessage(
+        chatId,
+        `✅ هیچ کار انسانی (Human Action Task) منتظری برای پروژه ${proj.name} وجود ندارد.`,
+        [[{ text: '🏠 منوی اصلی', callback_data: 'menu:home' }]],
+      );
+      return;
+    }
+    for (const row of res.rows) {
+      await this.sendApprovalCard(row.id, chatId, canApprove || row.assigned_to_chat_id === chatId);
     }
   }
 

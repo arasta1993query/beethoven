@@ -129,14 +129,20 @@ export function TaskTable({
                     </span>
                   </td>
                   <td style={{ whiteSpace: 'nowrap' }}>
-                    <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                      <span className="badge info" style={{ fontSize: 10 }}>
-                        {cModel} ({cEffort})
+                    {t.executor === 'human' ? (
+                      <span className="badge warn" style={{ fontSize: 10 }}>
+                        👤 HUMAN ACTION
                       </span>
-                      <span className="badge purple" style={{ fontSize: 10 }}>
-                        {rModel} ({rEffort})
-                      </span>
-                    </div>
+                    ) : (
+                      <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                        <span className="badge info" style={{ fontSize: 10 }}>
+                          {cModel} ({cEffort})
+                        </span>
+                        <span className="badge purple" style={{ fontSize: 10 }}>
+                          {rModel} ({rEffort})
+                        </span>
+                      </div>
+                    )}
                   </td>
                   <td className="muted">{(t.dependencies || []).join(', ') || '—'}</td>
                   <td>

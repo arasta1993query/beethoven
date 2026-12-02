@@ -68,6 +68,7 @@ export function ApprovalsPage({ approvals, busy, runAction }: ApprovalsPageProps
       {approvals.length === 0 && <p className="muted">No approvals recorded.</p>}
       {approvals.map((a) => {
         const isPending = a.status === 'pending';
+        const isHumanAction = Boolean(a.payload?.isHumanActionTask);
         const members = membersByProject[a.project_id] || [];
         const responseText = replyById[a.id] ?? '';
         const selectedAssignee = assignById[a.id] ?? (members[0]?.chat_id || '');
@@ -79,6 +80,11 @@ export function ApprovalsPage({ approvals, busy, runAction }: ApprovalsPageProps
               <div>
                 <strong>{a.title}</strong>{' '}
                 <span className={statusBadgeClass(a.status)}>{a.status}</span>
+                {isHumanAction && (
+                  <span className="badge warn" style={{ marginLeft: 6 }}>
+                    👤 Human Action Task
+                  </span>
+                )}
                 {a.routed_directly === 1 && (
                   <span className="badge purple" style={{ marginLeft: 6 }}>
                     Follow-up Thread
@@ -156,12 +162,18 @@ export function ApprovalsPage({ approvals, busy, runAction }: ApprovalsPageProps
                   <label>
                     {a.draft_response
                       ? 'Teammate Draft Answer (edit if needed, then Approve & Send to Agent)'
-                      : 'Optional Text Answer / Guidance for the Agent'}
+                      : isHumanAction
+                        ? 'Completion Output / Notes for Downstream Agents (e.g. IP, domain, confirmation)'
+                        : 'Optional Text Answer / Guidance for the Agent'}
                   </label>
                   <textarea
                     rows={3}
                     dir="auto"
-                    placeholder="Type an answer, domain rule, or guidance to inject into the agent's next turn..."
+                    placeholder={
+                      isHumanAction
+                        ? 'Record what was done or any outputs (URLs, IPs, decisions, confirmations) needed by dependent tasks...'
+                        : "Type an answer, domain rule, or guidance to inject into the agent's next turn..."
+                    }
                     value={responseText}
                     onChange={(e) =>
                       setReplyById((prev) => ({ ...prev, [a.id]: e.target.value }))
@@ -182,7 +194,11 @@ export function ApprovalsPage({ approvals, busy, runAction }: ApprovalsPageProps
                         )
                       }
                     >
-                      {responseText.trim() ? '✅ Approve & Send Answer to Agent' : '✅ Approve'}
+                      {isHumanAction
+                        ? '✅ Mark Completed & Unblock Next Tasks'
+                        : responseText.trim()
+                          ? '✅ Approve & Send Answer to Agent'
+                          : '✅ Approve'}
                     </button>
                     <button
                       className="danger"

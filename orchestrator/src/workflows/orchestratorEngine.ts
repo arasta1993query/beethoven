@@ -120,6 +120,9 @@ export interface TaskRow {
   acceptance_criteria: string[];
   verification_commands: string[];
   requires_human_approval: boolean;
+  executor?: 'codex' | 'human';
+  human_checklist?: string[];
+  human_output?: string | null;
   status: string;
   review_attempts: number;
   max_review_attempts: number | null;
@@ -634,13 +637,16 @@ export class OrchestratorEngine {
       const cappedCodexEffort = t.codexEffort === 'high' ? 'medium' : (t.codexEffort ?? defaultCodexEffort);
       const defaultReviewModel = t.estimatedComplexity === 'high' ? 'opus' : 'sonnet';
       const defaultReviewEffort = t.estimatedComplexity === 'low' ? 'low' : 'medium';
+      const executor: 'codex' | 'human' = t.executor === 'human' ? 'human' : 'codex';
+      const humanChecklist = Array.isArray(t.humanChecklist) ? t.humanChecklist : [];
       const res = await query<TaskRow>(
         `INSERT INTO tasks (
           project_id, task_key, milestone, title, description, implementation_prompt,
           dependencies, parallelizable, priority, estimated_complexity,
           codex_model, codex_effort, review_model, review_effort,
-          allowed_files, acceptance_criteria, verification_commands, requires_human_approval, status
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16::jsonb,$17::jsonb,$18,$19)
+          allowed_files, acceptance_criteria, verification_commands, requires_human_approval,
+          executor, human_checklist, status
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16::jsonb,$17::jsonb,$18,$19,$20::jsonb,$21)
         RETURNING *`,
         [
           projectId,
@@ -661,6 +667,8 @@ export class OrchestratorEngine {
           JSON.stringify(t.acceptanceCriteria),
           JSON.stringify(t.verificationCommands),
           t.requiresHumanApproval,
+          executor,
+          JSON.stringify(humanChecklist),
           initialStatus,
         ],
       );
@@ -1427,6 +1435,37 @@ export class OrchestratorEngine {
       let task = await this.getTask(taskId);
       if (!project || !task) return;
       taskKeyForCleanup = task.task_key;
+
+      // Human Action Task: executed by a human (via Telegram or Dashboard) instead of Codex.
+      // Skips git worktree & Codex worker, creates an actionable checklist gate, and unblocks
+      // downstream tasks once marked completed.
+      if (task.executor === 'human') {
+        const checklist = Array.isArray(task.human_checklist) ? task.human_checklist : [];
+        const checklistLines =
+          checklist.length > 0
+            ? `\n\nChecklist:\n${checklist.map((step, i) => `${i + 1}. ${step}`).join('\n')}`
+            : '';
+        await this.transitionTask(
+          projectId,
+          taskId,
+          task.status,
+          'AWAITING_HUMAN',
+          'Human action task — waiting for human execution',
+        );
+        await this.createApprovalGate({
+          projectId,
+          taskId,
+          gateType: 'human_intervention',
+          title: `👤 Human Action [${task.task_key}]: ${task.title}`,
+          description: `${task.description}${checklistLines}`,
+          payload: {
+            isHumanActionTask: true,
+            checklist,
+          },
+        });
+        return;
+      }
+
       const taskTmpDir = getTaskTmpDirSync(task.task_key);
 
       // Human approval gate before starting sensitive tasks (skipped when Full Autonomous / auto_approve_task_gates is enabled)
@@ -1529,8 +1568,36 @@ export class OrchestratorEngine {
             [taskId],
           );
 
+          let humanPrereqBlock = '';
+          if (Array.isArray(task.dependencies) && task.dependencies.length > 0) {
+            const prereqRes = await query<{
+              task_key: string;
+              title: string;
+              human_output: string;
+            }>(
+              `SELECT task_key, title, human_output
+               FROM tasks
+               WHERE project_id = $1
+                 AND executor = 'human'
+                 AND status = 'COMPLETED'
+                 AND human_output IS NOT NULL
+                 AND TRIM(human_output) != ''`,
+              [projectId],
+            );
+            const depSet = new Set(task.dependencies);
+            const matchedPrereqs = prereqRes.rows.filter((r) => depSet.has(r.task_key));
+            if (matchedPrereqs.length > 0) {
+              humanPrereqBlock = [
+                '',
+                '=== COMPLETED HUMAN PREREQUISITE OUTPUTS ===',
+                'The following prerequisite human action tasks have been completed. Use their reported outputs/confirmations below:',
+                ...matchedPrereqs.map((p) => `- [${p.task_key}] ${p.title}: ${p.human_output}`),
+              ].join('\n');
+            }
+          }
+
           const guidanceBlock =
-            guidanceRes.rows.length > 0
+            (guidanceRes.rows.length > 0
               ? [
                   '',
                   '=== HUMAN GUIDANCE & APPROVED ANSWERS ===',
@@ -1549,7 +1616,7 @@ export class OrchestratorEngine {
                   '',
                   'HUMAN QUESTION ROUTING PROTOCOL (use ONLY if genuinely blocked by missing product/domain requirements):',
                   '- Output `[NEED_HUMAN_NEW: <your concise question>]` on its own line to pause and ask the Project Admin.',
-                ].join('\n');
+                ].join('\n')) + humanPrereqBlock;
 
           const implPrompt = codexExternalId
             ? [
@@ -2728,6 +2795,28 @@ export class OrchestratorEngine {
 
     if (decision === 'approved') {
       if (approval.task_id) {
+        const task = await this.getTask(approval.task_id);
+        if (task?.executor === 'human') {
+          const outputText = humanResponse?.trim() || note?.trim() || 'Completed by human';
+          await query(
+            `UPDATE tasks
+             SET human_output = $1,
+                 completed_at = NOW(),
+                 updated_at = NOW()
+             WHERE id = $2`,
+            [outputText, approval.task_id],
+          );
+          await this.transitionTask(
+            approval.project_id,
+            approval.task_id,
+            task.status,
+            'COMPLETED',
+            `Human action task completed: ${outputText.slice(0, 200)}`,
+            'human',
+          );
+          void this.tick();
+          return;
+        }
         await this.retryTask(approval.task_id, false);
       }
       if (approval.gate_type === 'rate_limit' || approval.gate_type === 'auth_expired') {
