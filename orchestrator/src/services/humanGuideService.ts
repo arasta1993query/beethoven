@@ -309,6 +309,7 @@ export async function executeCurrentGuideStep(
     model: project.claude_docs_model || 'sonnet',
     effort: 'medium',
     readOnly: false,
+    allowedTools: ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash'],
     timeoutMs: 240_000,
   });
 
