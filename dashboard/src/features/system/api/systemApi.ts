@@ -23,7 +23,7 @@ export function discoverLocalRepos() {
   return apiFetch<{ repos: any[] }>('/system/discover-repos').catch(() => ({ repos: [] }));
 }
 
-export type AgentProviderId = 'claude' | 'codex' | 'gemini' | 'antigravity' | 'opencode';
+export type AgentProviderId = string;
 
 export interface SystemSettings {
   responseLanguage: string;
@@ -43,6 +43,9 @@ export interface ProviderHealthEntry {
   installNote: string;
   apiKeyHint: string;
   docsUrl: string;
+  isCustom?: boolean;
+  commandTemplate?: string;
+  promptMode?: 'stdin' | 'arg';
   capabilities: {
     supportsSessionResume: boolean;
     supportsNativeJsonSchema: boolean;
@@ -122,6 +125,31 @@ export function openProviderLoginTerminal(providerId: AgentProviderId) {
     loginCommand: string;
     message: string;
   }>(`/system/providers/${providerId}/login-terminal`, { method: 'POST' });
+}
+
+export function saveCustomProvider(payload: {
+  displayName: string;
+  binary: string;
+  commandTemplate: string;
+  promptMode?: 'stdin' | 'arg';
+  versionCommand?: string;
+  loginCommand?: string;
+  installCommand?: string;
+}) {
+  return apiFetch<{ customProvider: any; providers: ProviderHealthEntry[] }>(
+    '/system/providers/custom',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export function deleteCustomProvider(providerId: string) {
+  return apiFetch<{ providers: ProviderHealthEntry[] }>(
+    `/system/providers/custom/${encodeURIComponent(providerId)}`,
+    { method: 'DELETE' },
+  );
 }
 
 export function getProjectCosts(projectId: string) {

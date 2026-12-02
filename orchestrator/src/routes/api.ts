@@ -39,6 +39,10 @@ import {
   isValidProviderId,
   openProviderLoginTerminal,
 } from '../services/providerSetupService.js';
+import {
+  deleteCustomProvider,
+  upsertCustomProvider,
+} from '../services/customProviderService.js';
 import { listTelegramAudit } from '../services/telegramAuditService.js';
 import { telegramBotService } from '../services/telegramBotService.js';
 import type { OrchestratorEngine } from '../workflows/orchestratorEngine.js';
@@ -1232,6 +1236,48 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
   });
 
   router.get('/system/providers', async (_req, res) => {
+    const providers = await engine.checkAllProvidersHealth();
+    res.json({ providers });
+  });
+
+  router.post('/system/providers/custom', async (req, res) => {
+    const {
+      id,
+      displayName,
+      binary,
+      commandTemplate,
+      promptMode,
+      versionCommand,
+      loginCommand,
+      installCommand,
+    } = req.body || {};
+    if (
+      typeof displayName !== 'string' ||
+      !displayName.trim() ||
+      typeof binary !== 'string' ||
+      !binary.trim() ||
+      typeof commandTemplate !== 'string' ||
+      !commandTemplate.trim()
+    ) {
+      res.status(400).json({ error: 'displayName, binary, and commandTemplate are required' });
+      return;
+    }
+    const created = await upsertCustomProvider({
+      id: typeof id === 'string' ? id : undefined,
+      displayName,
+      binary,
+      commandTemplate,
+      promptMode: promptMode === 'arg' ? 'arg' : 'stdin',
+      versionCommand: typeof versionCommand === 'string' ? versionCommand : undefined,
+      loginCommand: typeof loginCommand === 'string' ? loginCommand : undefined,
+      installCommand: typeof installCommand === 'string' ? installCommand : null,
+    });
+    const providers = await engine.checkAllProvidersHealth();
+    res.status(201).json({ customProvider: created, providers });
+  });
+
+  router.delete('/system/providers/custom/:id', async (req, res) => {
+    await deleteCustomProvider(req.params.id);
     const providers = await engine.checkAllProvidersHealth();
     res.json({ providers });
   });

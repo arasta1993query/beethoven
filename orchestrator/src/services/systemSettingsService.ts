@@ -4,10 +4,10 @@ import { type AgentProviderId, normalizeProviderId } from '../adapters/providerR
 export interface SystemSettings {
   responseLanguage: string;
   autoResumeOnQuotaReset: boolean;
-  defaultArchitectProvider: AgentProviderId;
-  defaultImplementerProvider: AgentProviderId;
-  defaultReviewerProvider: AgentProviderId;
-  defaultDocsProvider: AgentProviderId;
+  defaultArchitectProvider: string;
+  defaultImplementerProvider: string;
+  defaultReviewerProvider: string;
+  defaultDocsProvider: string;
 }
 
 const KEYS = {
@@ -80,16 +80,16 @@ export async function updateSystemSettings(
         ? patch.autoResumeOnQuotaReset
         : current.autoResumeOnQuotaReset,
     defaultArchitectProvider: patch.defaultArchitectProvider
-      ? normalizeProviderId(patch.defaultArchitectProvider, current.defaultArchitectProvider)
+      ? normalizeProviderId(patch.defaultArchitectProvider, 'claude')
       : current.defaultArchitectProvider,
     defaultImplementerProvider: patch.defaultImplementerProvider
-      ? normalizeProviderId(patch.defaultImplementerProvider, current.defaultImplementerProvider)
+      ? normalizeProviderId(patch.defaultImplementerProvider, 'codex')
       : current.defaultImplementerProvider,
     defaultReviewerProvider: patch.defaultReviewerProvider
-      ? normalizeProviderId(patch.defaultReviewerProvider, current.defaultReviewerProvider)
+      ? normalizeProviderId(patch.defaultReviewerProvider, 'claude')
       : current.defaultReviewerProvider,
     defaultDocsProvider: patch.defaultDocsProvider
-      ? normalizeProviderId(patch.defaultDocsProvider, current.defaultDocsProvider)
+      ? normalizeProviderId(patch.defaultDocsProvider, 'claude')
       : current.defaultDocsProvider,
   };
 

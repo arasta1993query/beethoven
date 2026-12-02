@@ -89,19 +89,17 @@ export const PROVIDER_DEFINITIONS: Record<AgentProviderId, ProviderDefinition> =
     id: 'antigravity',
     displayName: 'Google Antigravity CLI (agy)',
     binary: 'agy',
-    loginCommand: 'agy auth login',
-    apiKeyHint: 'Sign in via `agy auth login` using your Antigravity account',
-    docsUrl: 'https://antigravity.google',
+    loginCommand: 'agy',
+    apiKeyHint: 'Launch `agy` on first run and follow the sign-in prompts with your Google / Antigravity account',
+    docsUrl: 'https://antigravity.google/docs/cli/reference',
     capabilities: {
-      supportsSessionResume: false,
-      supportsNativeJsonSchema: false,
-      supportsReadOnly: false,
-      supportsEffort: false,
+      supportsSessionResume: true,
+      supportsNativeJsonSchema: true,
+      supportsReadOnly: true,
+      supportsEffort: true,
     },
     defaultModels: [
       { id: '', label: 'Antigravity Default' },
-      { id: 'pro', label: 'Pro' },
-      { id: 'flash', label: 'Flash' },
     ],
   },
   opencode: {
@@ -240,9 +238,18 @@ export class GenericCliAdapter implements IAgentProviderAdapter {
       if (options.model) args.push('-m', options.model);
       args.push(effectivePrompt);
     } else if (this.def.id === 'antigravity') {
-      args.push('run');
+      args.push('-p', options.prompt);
       if (options.model) args.push('--model', options.model);
-      args.push(effectivePrompt);
+      if (options.effort) args.push('--effort', String(options.effort));
+      if (options.resumeSessionId) args.push('--conversation', options.resumeSessionId);
+      if (options.readOnly) {
+        args.push('--mode', 'plan');
+      } else {
+        args.push('--dangerously-skip-permissions');
+      }
+      if (options.jsonSchema) {
+        args.push('--output-format', 'json', '--json-schema', JSON.stringify(options.jsonSchema));
+      }
     } else {
       passPromptViaStdin = true;
     }

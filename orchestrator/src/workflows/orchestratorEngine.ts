@@ -84,10 +84,10 @@ export interface ProjectRow {
   claude_effort: string | null;
   claude_docs_effort: string | null;
   codex_effort: string | null;
-  architect_provider?: AgentProviderId | null;
-  implementer_provider?: AgentProviderId | null;
-  reviewer_provider?: AgentProviderId | null;
-  docs_provider?: AgentProviderId | null;
+  architect_provider?: string | null;
+  implementer_provider?: string | null;
+  reviewer_provider?: string | null;
+  docs_provider?: string | null;
   budget_limit_usd?: number | null;
   budget_checkpoint_usd?: number | null;
   budget_last_checkpoint_usd?: number | null;
@@ -225,7 +225,7 @@ export class OrchestratorEngine {
     project: ProjectRow | null,
     phase: string,
     fallbackSlot: 'claude' | 'codex',
-  ): AgentProviderId {
+  ): string {
     if (!project) return fallbackSlot;
     if (phase === 'refinement' || phase === 'planning') {
       return normalizeProviderId(project.architect_provider, 'claude');
@@ -3037,7 +3037,7 @@ export class OrchestratorEngine {
     });
 
     const providerId = this.resolveProviderForPhase(proj, params.phase, params.agentType);
-    const adapter = this.providerRegistry.getAdapter(providerId);
+    const adapter = await this.providerRegistry.getAdapterAsync(providerId);
     const brokerToken =
       params.agentType === 'codex' && params.taskId
         ? issueBrokerToken(params.projectId, params.taskId)

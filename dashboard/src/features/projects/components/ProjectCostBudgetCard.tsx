@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import {
   type AgentProviderId,
   getProjectCosts,
+  getProvidersHealth,
   type ProjectCostSummary,
 } from '../../system/api/systemApi';
 import { updateProjectSettings } from '../api/projectsApi';
@@ -28,6 +29,7 @@ export function ProjectCostBudgetCard({
   setBannerSuccess,
 }: ProjectCostBudgetCardProps) {
   const [costs, setCosts] = useState<ProjectCostSummary | null>(null);
+  const [providerOptions, setProviderOptions] = useState(PROVIDER_OPTIONS);
   const [architectProvider, setArchitectProvider] = useState<AgentProviderId>(
     project.architect_provider || 'claude',
   );
@@ -59,6 +61,13 @@ export function ProjectCostBudgetCard({
     getProjectCosts(project.id)
       .then(setCosts)
       .catch(() => {});
+    getProvidersHealth()
+      .then((res) => {
+        if (res.providers?.length) {
+          setProviderOptions(res.providers.map((p) => ({ id: p.id, label: p.displayName })));
+        }
+      })
+      .catch(() => {});
   }, [
     project.id,
     project.architect_provider,
@@ -89,7 +98,7 @@ export function ProjectCostBudgetCard({
             value={architectProvider}
             onChange={(e) => setArchitectProvider(e.target.value as AgentProviderId)}
           >
-            {PROVIDER_OPTIONS.map((p) => (
+            {providerOptions.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.label}
               </option>
@@ -102,7 +111,7 @@ export function ProjectCostBudgetCard({
             value={implementerProvider}
             onChange={(e) => setImplementerProvider(e.target.value as AgentProviderId)}
           >
-            {PROVIDER_OPTIONS.map((p) => (
+            {providerOptions.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.label}
               </option>
@@ -115,7 +124,7 @@ export function ProjectCostBudgetCard({
             value={reviewerProvider}
             onChange={(e) => setReviewerProvider(e.target.value as AgentProviderId)}
           >
-            {PROVIDER_OPTIONS.map((p) => (
+            {providerOptions.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.label}
               </option>
@@ -128,7 +137,7 @@ export function ProjectCostBudgetCard({
             value={docsProvider}
             onChange={(e) => setDocsProvider(e.target.value as AgentProviderId)}
           >
-            {PROVIDER_OPTIONS.map((p) => (
+            {providerOptions.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.label}
               </option>

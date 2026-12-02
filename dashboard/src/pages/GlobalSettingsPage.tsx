@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   type AgentProviderId,
+  deleteCustomProvider,
   getProvidersHealth,
   getSystemSettings,
   installProviderCli,
   openProviderLoginTerminal,
   type ProviderHealthEntry,
+  saveCustomProvider,
   updateSystemSettings,
 } from '../features/system/api/systemApi';
 
@@ -40,8 +42,22 @@ export function GlobalSettingsPage({
   const [installingId, setInstallingId] = useState<AgentProviderId | null>(null);
   const [installLogs, setInstallLogs] = useState<Record<string, { ok: boolean; output: string }>>({});
   const [openingLoginId, setOpeningLoginId] = useState<AgentProviderId | null>(null);
+  const [showCustomForm, setShowCustomForm] = useState(false);
+  const [customForm, setCustomForm] = useState({
+    displayName: '',
+    binary: '',
+    commandTemplate: '',
+    promptMode: 'arg' as 'stdin' | 'arg',
+    loginCommand: '',
+    installCommand: '',
+  });
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+
+  const allProviderOptions =
+    providers.length > 0
+      ? providers.map((p) => ({ id: p.id, label: p.displayName }))
+      : PROVIDER_OPTIONS;
 
   const load = useCallback(async () => {
     try {
@@ -139,6 +155,56 @@ export function GlobalSettingsPage({
     }
   }
 
+  async function handleAddCustomProvider() {
+    if (!customForm.displayName.trim() || !customForm.binary.trim() || !customForm.commandTemplate.trim()) {
+      setBannerError('Display Name, Binary, and Command Template are required.');
+      return;
+    }
+    setSaving(true);
+    setBannerError('');
+    setBannerSuccess('');
+    try {
+      const res = await saveCustomProvider({
+        displayName: customForm.displayName.trim(),
+        binary: customForm.binary.trim(),
+        commandTemplate: customForm.commandTemplate.trim(),
+        promptMode: customForm.promptMode,
+        loginCommand: customForm.loginCommand.trim() || undefined,
+        installCommand: customForm.installCommand.trim() || undefined,
+      });
+      setProviders(res.providers || []);
+      setCustomForm({
+        displayName: '',
+        binary: '',
+        commandTemplate: '',
+        promptMode: 'arg',
+        loginCommand: '',
+        installCommand: '',
+      });
+      setShowCustomForm(false);
+      setBannerSuccess('Custom CLI Provider added! It is now available in all Role Routing dropdowns.');
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleDeleteCustomProvider(id: string) {
+    setSaving(true);
+    setBannerError('');
+    setBannerSuccess('');
+    try {
+      const res = await deleteCustomProvider(id);
+      setProviders(res.providers || []);
+      setBannerSuccess('Custom CLI Provider removed.');
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  }
+
   return (
     <div style={{ display: 'grid', gap: 14, maxWidth: 960 }}>
       <div className="card">
@@ -222,7 +288,7 @@ export function GlobalSettingsPage({
                     value={defaultArchitectProvider}
                     onChange={(e) => setDefaultArchitectProvider(e.target.value as AgentProviderId)}
                   >
-                    {PROVIDER_OPTIONS.map((p) => (
+                    {allProviderOptions.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.label}
                       </option>
@@ -237,7 +303,7 @@ export function GlobalSettingsPage({
                       setDefaultImplementerProvider(e.target.value as AgentProviderId)
                     }
                   >
-                    {PROVIDER_OPTIONS.map((p) => (
+                    {allProviderOptions.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.label}
                       </option>
@@ -250,7 +316,7 @@ export function GlobalSettingsPage({
                     value={defaultReviewerProvider}
                     onChange={(e) => setDefaultReviewerProvider(e.target.value as AgentProviderId)}
                   >
-                    {PROVIDER_OPTIONS.map((p) => (
+                    {allProviderOptions.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.label}
                       </option>
@@ -263,7 +329,7 @@ export function GlobalSettingsPage({
                     value={defaultDocsProvider}
                     onChange={(e) => setDefaultDocsProvider(e.target.value as AgentProviderId)}
                   >
-                    {PROVIDER_OPTIONS.map((p) => (
+                    {allProviderOptions.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.label}
                       </option>
@@ -291,10 +357,94 @@ export function GlobalSettingsPage({
               CLI using either your subscription account or API key.
             </div>
           </div>
-          <button type="button" onClick={() => void load()}>
-            🔄 Refresh Status
-          </button>
+          <div className="row" style={{ gap: 8 }}>
+            <button
+              type="button"
+              className="primary"
+              onClick={() => setShowCustomForm((v) => !v)}
+            >
+              {showCustomForm ? 'Cancel' : '+ Add Custom CLI Provider'}
+            </button>
+            <button type="button" onClick={() => void load()}>
+              🔄 Refresh Status
+            </button>
+          </div>
         </div>
+
+        {showCustomForm && (
+          <div
+            className="card"
+            style={{
+              background: 'rgba(139, 92, 246, 0.08)',
+              borderColor: 'rgba(139, 92, 246, 0.4)',
+              marginBottom: 12,
+            }}
+          >
+            <h4 style={{ marginTop: 0, marginBottom: 8 }}>Add Custom CLI Provider (Admin)</h4>
+            <div className="grid-2">
+              <div className="field">
+                <label>Display Name *</label>
+                <input
+                  placeholder="e.g. Aider / Goose / My Agent"
+                  value={customForm.displayName}
+                  onChange={(e) => setCustomForm({ ...customForm, displayName: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label>CLI Binary *</label>
+                <input
+                  placeholder="e.g. aider"
+                  value={customForm.binary}
+                  onChange={(e) => setCustomForm({ ...customForm, binary: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label>Command Template * (use <code>{'{{prompt}}'}</code> or leave for stdin)</label>
+                <input
+                  placeholder="e.g. aider --yes --message {{prompt}}"
+                  value={customForm.commandTemplate}
+                  onChange={(e) => setCustomForm({ ...customForm, commandTemplate: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label>Prompt Passing Mode</label>
+                <select
+                  value={customForm.promptMode}
+                  onChange={(e) =>
+                    setCustomForm({ ...customForm, promptMode: e.target.value as 'stdin' | 'arg' })
+                  }
+                >
+                  <option value="arg">CLI Argument (replaces {'{{prompt}}'} or appends)</option>
+                  <option value="stdin">Standard Input (stdin)</option>
+                </select>
+              </div>
+              <div className="field">
+                <label>Login Command (optional)</label>
+                <input
+                  placeholder="e.g. aider --login"
+                  value={customForm.loginCommand}
+                  onChange={(e) => setCustomForm({ ...customForm, loginCommand: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label>Install Command (optional)</label>
+                <input
+                  placeholder="e.g. pip install aider-chat"
+                  value={customForm.installCommand}
+                  onChange={(e) => setCustomForm({ ...customForm, installCommand: e.target.value })}
+                />
+              </div>
+            </div>
+            <button
+              type="button"
+              className="primary"
+              disabled={saving}
+              onClick={() => void handleAddCustomProvider()}
+            >
+              Save Custom Provider
+            </button>
+          </div>
+        )}
 
         <div style={{ display: 'grid', gap: 10 }}>
           {providers.map((p) => {
@@ -366,6 +516,17 @@ export function GlobalSettingsPage({
                     >
                       {copiedId === p.id ? '✓ Copied' : 'Copy Cmd'}
                     </button>
+                    {p.isCustom && (
+                      <button
+                        type="button"
+                        className="danger"
+                        disabled={saving}
+                        style={{ padding: '3px 8px', fontSize: 11.5 }}
+                        onClick={() => void handleDeleteCustomProvider(p.id)}
+                      >
+                        🗑 Delete
+                      </button>
+                    )}
                   </div>
                 </div>
                 {log && (

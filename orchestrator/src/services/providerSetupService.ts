@@ -2,9 +2,11 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
   type AgentProviderId,
+  isCustomProviderId,
   PROVIDER_DEFINITIONS,
   VALID_PROVIDER_IDS,
 } from '../adapters/providerRegistry.js';
+import { getCustomProvider } from './customProviderService.js';
 import { eventBus } from './logger.js';
 
 const execFileAsync = promisify(execFile);
@@ -28,8 +30,8 @@ export const PROVIDER_INSTALL_SPECS: Record<AgentProviderId, ProviderInstallSpec
     installNote: 'Installs Google Gemini CLI globally via npm.',
   },
   antigravity: {
-    installCommand: null,
-    installNote: 'Install Antigravity CLI (agy) from https://antigravity.google.',
+    installCommand: 'curl -fsSL https://antigravity.google/cli/install.sh | bash',
+    installNote: 'Installs official Google Antigravity CLI (agy) to ~/.local/bin/agy.',
   },
   opencode: {
     installCommand: 'npm install -g opencode-ai',
@@ -37,23 +39,35 @@ export const PROVIDER_INSTALL_SPECS: Record<AgentProviderId, ProviderInstallSpec
   },
 };
 
-export function isValidProviderId(id: string): id is AgentProviderId {
-  return VALID_PROVIDER_IDS.includes(id as AgentProviderId);
+export function isValidProviderId(id: string): boolean {
+  return VALID_PROVIDER_IDS.includes(id as AgentProviderId) || isCustomProviderId(id);
 }
 
-export async function installProviderCli(providerId: AgentProviderId): Promise<{
+export async function installProviderCli(providerId: string): Promise<{
   ok: boolean;
   exitCode: number | null;
   output: string;
   durationMs: number;
   installCommand: string | null;
 }> {
-  const spec = PROVIDER_INSTALL_SPECS[providerId];
-  if (!spec.installCommand) {
+  let installCommand: string | null = null;
+  let installNote = 'No install command configured.';
+
+  if (VALID_PROVIDER_IDS.includes(providerId as AgentProviderId)) {
+    const spec = PROVIDER_INSTALL_SPECS[providerId as AgentProviderId];
+    installCommand = spec.installCommand;
+    installNote = spec.installNote;
+  } else if (isCustomProviderId(providerId)) {
+    const custom = await getCustomProvider(providerId);
+    installCommand = custom?.install_command || null;
+    installNote = custom ? 'No install command configured for this custom CLI.' : 'Custom provider not found.';
+  }
+
+  if (!installCommand) {
     return {
       ok: false,
       exitCode: 1,
-      output: spec.installNote,
+      output: installNote,
       durationMs: 0,
       installCommand: null,
     };
@@ -61,8 +75,8 @@ export async function installProviderCli(providerId: AgentProviderId): Promise<{
 
   const startedAt = Date.now();
   return new Promise((resolve) => {
-    let output = `$ ${spec.installCommand}\n`;
-    const child = spawn('bash', ['-lc', spec.installCommand!], {
+    let output = `$ ${installCommand}\n`;
+    const child = spawn('bash', ['-lc', installCommand!], {
       env: { ...process.env, CI: 'true' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -90,7 +104,7 @@ export async function installProviderCli(providerId: AgentProviderId): Promise<{
         exitCode: null,
         output: `${output}\n[Timed out after 5 minutes]`,
         durationMs: Date.now() - startedAt,
-        installCommand: spec.installCommand,
+        installCommand,
       });
     }, 5 * 60 * 1000);
 
@@ -101,7 +115,7 @@ export async function installProviderCli(providerId: AgentProviderId): Promise<{
         exitCode: null,
         output: `${output}\n${err.message}`,
         durationMs: Date.now() - startedAt,
-        installCommand: spec.installCommand,
+        installCommand,
       });
     });
 
@@ -112,7 +126,7 @@ export async function installProviderCli(providerId: AgentProviderId): Promise<{
         exitCode: code,
         output,
         durationMs: Date.now() - startedAt,
-        installCommand: spec.installCommand,
+        installCommand,
       });
     });
   });
@@ -158,17 +172,27 @@ async function commandExists(bin: string): Promise<boolean> {
   }
 }
 
-export async function openProviderLoginTerminal(providerId: AgentProviderId): Promise<{
+export async function openProviderLoginTerminal(providerId: string): Promise<{
   opened: boolean;
   terminal?: string;
   headless?: boolean;
   loginCommand: string;
   message: string;
 }> {
-  const def = PROVIDER_DEFINITIONS[providerId];
-  const loginCommand = def.loginCommand;
+  let displayName = providerId;
+  let loginCommand = providerId;
+  if (VALID_PROVIDER_IDS.includes(providerId as AgentProviderId)) {
+    const def = PROVIDER_DEFINITIONS[providerId as AgentProviderId];
+    displayName = def.displayName;
+    loginCommand = def.loginCommand;
+  } else if (isCustomProviderId(providerId)) {
+    const custom = await getCustomProvider(providerId);
+    if (!custom) throw new Error('Custom provider not found');
+    displayName = custom.display_name;
+    loginCommand = custom.login_command || custom.binary;
+  }
   const shellScript = [
-    `echo "=== Beethoven — ${def.displayName} Login ==="`,
+    `echo "=== Beethoven — ${displayName} Login ==="`,
     `echo "Running: ${loginCommand}"`,
     `echo ""`,
     loginCommand,
@@ -189,7 +213,7 @@ export async function openProviderLoginTerminal(providerId: AgentProviderId): Pr
       opened: true,
       terminal: 'Terminal.app',
       loginCommand,
-      message: `Opened macOS Terminal for ${def.displayName} login.`,
+      message: `Opened macOS Terminal for ${displayName} login.`,
     };
   }
 
