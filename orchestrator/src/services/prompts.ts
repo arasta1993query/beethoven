@@ -162,6 +162,7 @@ export function buildMultiMilestonePlanningPrompt(params: {
     '- Set each task\'s "milestoneKey" field to the exact milestoneKey it belongs to (e.g., "M2" or "M3").',
     '- Provide thorough, self-contained implementationPrompt instructions, concrete acceptanceCriteria, and valid verificationCommands for each task.',
     '- TOKEN EFFICIENCY: Keep each task atomic and tightly scoped (~5–10 files, completable in <5 minutes). Split large features or big E2E/acceptance suites into 2 smaller tasks to avoid O(N²) context cache growth.',
+    '- FAST & PARALLEL INTEGRATION TESTS: Never design integration tests that boot a separate Docker/Testcontainer per test class or cram all test classes into a single serial collection. Share ONE container instance per test run (Postgres/Redis/etc.), isolate each test suite with a fast per-suite database/schema (e.g. PostgreSQL `CREATE DATABASE ... TEMPLATE ...`) and separate Redis DB index/prefix, and partition integration tests into independent parallel collections/suites by module so all CPU cores are utilized.',
     '- HYBRID HUMAN + AI TASKS: Separate real-world external/ops/legal/account tasks from coding tasks:',
     '  * Set executor: "codex" (AI worker) for all code, IaC (Docker/Nginx/CI/backup scripts), tests, security audits, and docs.',
     '  * Set executor: "human" ONLY for external actions an AI cannot perform (e.g., purchasing/provisioning a VPS, setting DNS, legal/business sign-offs, store developer console uploads, physical iOS Mac setup). Provide a concrete step-by-step humanChecklist array written in the user\'s configured communication language (keeping code/config keys/file paths in English), and keep independent AI tasks parallelizable so AI work is never blocked unnecessarily!',
@@ -194,6 +195,7 @@ export function buildPlanningPrompt(params: {
     '- Mark independent tasks with non-overlapping file scopes as parallelizable: true.',
     '- Specify allowedFiles when possible so parallel workers do not collide.',
     '- Provide concrete acceptanceCriteria and verificationCommands that match the project stack.',
+    '- FAST & PARALLEL INTEGRATION TESTS: Design integration tests to share ONE Testcontainer/DB/Redis instance per test run (isolating suites via lightweight per-suite DBs/schemas + separate Redis DB indices) and partition test classes into independent parallel collections by module instead of a single serial collection.',
     '- Set requiresHumanApproval: true ONLY for high-risk tasks (destructive migrations, production deploys, major auth/security architecture changes).',
     ...buildProviderAwareRoutingInstructions(params.providerContext),
     '- Return strictly valid JSON matching the required schema.',
@@ -237,6 +239,7 @@ export function buildCodexImplementationPrompt(params: {
     '- Run flutter/dart commands sequentially (e.g. `flutter analyze && flutter test`), NEVER concurrently in parallel (`&` or `Promise.all`), to avoid engine.stamp lock races.',
     '- Keep command output lean: use compact/quiet flags (e.g. `dotnet test --verbosity minimal`, `flutter test --reporter compact`, `npm test -- --silent`) and only inspect detailed logs on failure.',
     '- Write or update focused tests to cover your changes.',
+    '- FAST & PARALLEL INTEGRATION TESTS: When writing or modifying integration tests, NEVER spin up a new Docker/Testcontainer per test class or disable parallelization across unrelated test classes. Reuse a shared container per test run with lightweight per-suite DB/schema isolation (e.g. `CREATE DATABASE ... TEMPLATE ...`) and separate Redis DB indices/prefixes, and place test classes into module-scoped parallel collections so tests execute concurrently across all CPU cores.',
     '- Summarize what you changed and the verification results.',
   ]
     .filter(Boolean)
