@@ -2,14 +2,19 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   type AgentProviderId,
   deleteCustomProvider,
+  discoverProviderProfile,
+  getProviderDiscoveryPrompt,
   getProvidersHealth,
   getSystemSettings,
+  importProviderProfileJson,
   installProviderCli,
   openProviderLoginTerminal,
+  openProviderLogoutTerminal,
   type ProviderHealthEntry,
   saveCustomProvider,
   updateSystemSettings,
 } from '../features/system/api/systemApi';
+import { ProviderProfileEditor } from '../features/system/components/ProviderProfileEditor';
 
 export interface GlobalSettingsPageProps {
   setBannerError: (msg: string) => void;
@@ -42,7 +47,14 @@ export function GlobalSettingsPage({
   const [installingId, setInstallingId] = useState<AgentProviderId | null>(null);
   const [installLogs, setInstallLogs] = useState<Record<string, { ok: boolean; output: string }>>({});
   const [openingLoginId, setOpeningLoginId] = useState<AgentProviderId | null>(null);
+  const [expandedProfileId, setExpandedProfileId] = useState<string | null>(null);
   const [showCustomForm, setShowCustomForm] = useState(false);
+  const [customMode, setCustomMode] = useState<'discover' | 'import' | 'manual'>('discover');
+  const [discoverName, setDiscoverName] = useState('');
+  const [discoverBinary, setDiscoverBinary] = useState('');
+  const [discovering, setDiscovering] = useState(false);
+  const [discoveryPrompt, setDiscoveryPrompt] = useState('');
+  const [importJsonText, setImportJsonText] = useState('');
   const [customForm, setCustomForm] = useState({
     displayName: '',
     binary: '',
@@ -152,6 +164,95 @@ export function GlobalSettingsPage({
       setBannerError(err instanceof Error ? err.message : String(err));
     } finally {
       setOpeningLoginId(null);
+    }
+  }
+
+  async function handleOpenLogout(providerId: AgentProviderId) {
+    setOpeningLoginId(providerId);
+    setBannerError('');
+    setBannerSuccess('');
+    try {
+      const res = await openProviderLogoutTerminal(providerId);
+      if (res.opened) {
+        setBannerSuccess(res.message);
+      } else {
+        setBannerError(res.message);
+      }
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setOpeningLoginId(null);
+    }
+  }
+
+  async function handleAutoDiscoverProvider() {
+    if (!discoverName.trim()) {
+      setBannerError('Enter a provider name (e.g. Aider, Kiro, Goose).');
+      return;
+    }
+    setDiscovering(true);
+    setBannerError('');
+    setBannerSuccess('');
+    try {
+      const res = await discoverProviderProfile(
+        discoverName.trim(),
+        discoverBinary.trim() || undefined,
+      );
+      setDiscoveryPrompt(res.discoveryPrompt);
+      if (res.needsManual || !res.proposedProfile) {
+        setCustomMode('import');
+        setBannerError(
+          'No logged-in AI agent found to auto-discover. Copy the Discovery Prompt below, run it in any chatbot, and paste the JSON result here.',
+        );
+      } else {
+        setImportJsonText(JSON.stringify(res.proposedProfile, null, 2));
+        setCustomMode('import');
+        setBannerSuccess(
+          `Extracted full command profile using ${res.usedProvider}! Review the JSON below and click Import & Save.`,
+        );
+      }
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDiscovering(false);
+    }
+  }
+
+  async function handleCopyDiscoveryPrompt() {
+    try {
+      const prompt =
+        discoveryPrompt ||
+        (await getProviderDiscoveryPrompt(discoverName.trim() || 'My AI Coding CLI')).prompt;
+      setDiscoveryPrompt(prompt);
+      await navigator.clipboard?.writeText(prompt);
+      setBannerSuccess('Discovery prompt copied! Paste it into any chatbot and paste the JSON response below.');
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleImportProfileJson() {
+    if (!importJsonText.trim()) {
+      setBannerError('Paste the JSON profile first.');
+      return;
+    }
+    setSaving(true);
+    setBannerError('');
+    setBannerSuccess('');
+    try {
+      const res = await importProviderProfileJson(importJsonText);
+      setProviders(res.providers || []);
+      setImportJsonText('');
+      setDiscoverName('');
+      setDiscoverBinary('');
+      setShowCustomForm(false);
+      setBannerSuccess(
+        `Imported "${res.profile.display_name}" command profile into database! Available in all Role Routing menus.`,
+      );
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -380,69 +481,181 @@ export function GlobalSettingsPage({
               marginBottom: 12,
             }}
           >
-            <h4 style={{ marginTop: 0, marginBottom: 8 }}>Add Custom CLI Provider (Admin)</h4>
-            <div className="grid-2">
-              <div className="field">
-                <label>Display Name *</label>
-                <input
-                  placeholder="e.g. Aider / Goose / My Agent"
-                  value={customForm.displayName}
-                  onChange={(e) => setCustomForm({ ...customForm, displayName: e.target.value })}
-                />
-              </div>
-              <div className="field">
-                <label>CLI Binary *</label>
-                <input
-                  placeholder="e.g. aider"
-                  value={customForm.binary}
-                  onChange={(e) => setCustomForm({ ...customForm, binary: e.target.value })}
-                />
-              </div>
-              <div className="field">
-                <label>Command Template * (use <code>{'{{prompt}}'}</code> or leave for stdin)</label>
-                <input
-                  placeholder="e.g. aider --yes --message {{prompt}}"
-                  value={customForm.commandTemplate}
-                  onChange={(e) => setCustomForm({ ...customForm, commandTemplate: e.target.value })}
-                />
-              </div>
-              <div className="field">
-                <label>Prompt Passing Mode</label>
-                <select
-                  value={customForm.promptMode}
-                  onChange={(e) =>
-                    setCustomForm({ ...customForm, promptMode: e.target.value as 'stdin' | 'arg' })
-                  }
+            <div className="row" style={{ justifyContent: 'space-between', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
+              <h4 style={{ margin: 0 }}>Add Custom CLI Provider (Admin)</h4>
+              <div className="row" style={{ gap: 6 }}>
+                <button
+                  type="button"
+                  className={customMode === 'discover' ? 'primary' : ''}
+                  style={{ padding: '3px 10px', fontSize: 12 }}
+                  onClick={() => setCustomMode('discover')}
                 >
-                  <option value="arg">CLI Argument (replaces {'{{prompt}}'} or appends)</option>
-                  <option value="stdin">Standard Input (stdin)</option>
-                </select>
-              </div>
-              <div className="field">
-                <label>Login Command (optional)</label>
-                <input
-                  placeholder="e.g. aider --login"
-                  value={customForm.loginCommand}
-                  onChange={(e) => setCustomForm({ ...customForm, loginCommand: e.target.value })}
-                />
-              </div>
-              <div className="field">
-                <label>Install Command (optional)</label>
-                <input
-                  placeholder="e.g. pip install aider-chat"
-                  value={customForm.installCommand}
-                  onChange={(e) => setCustomForm({ ...customForm, installCommand: e.target.value })}
-                />
+                  ✨ AI Auto-Discover
+                </button>
+                <button
+                  type="button"
+                  className={customMode === 'import' ? 'primary' : ''}
+                  style={{ padding: '3px 10px', fontSize: 12 }}
+                  onClick={() => setCustomMode('import')}
+                >
+                  📋 Prompt / Paste JSON
+                </button>
+                <button
+                  type="button"
+                  className={customMode === 'manual' ? 'primary' : ''}
+                  style={{ padding: '3px 10px', fontSize: 12 }}
+                  onClick={() => setCustomMode('manual')}
+                >
+                  ✍️ Manual
+                </button>
               </div>
             </div>
-            <button
-              type="button"
-              className="primary"
-              disabled={saving}
-              onClick={() => void handleAddCustomProvider()}
-            >
-              Save Custom Provider
-            </button>
+
+            {customMode === 'discover' && (
+              <div style={{ display: 'grid', gap: 10 }}>
+                <div className="muted" style={{ fontSize: 12 }}>
+                  Enter the CLI provider name and Beethoven will use your first logged-in agent to
+                  extract all official install/login/logout/headless/read-only commands automatically.
+                </div>
+                <div className="grid-2">
+                  <div className="field" style={{ marginBottom: 0 }}>
+                    <label>Provider Name *</label>
+                    <input
+                      placeholder="e.g. Aider, Kiro CLI, Goose, Cline CLI"
+                      value={discoverName}
+                      onChange={(e) => setDiscoverName(e.target.value)}
+                    />
+                  </div>
+                  <div className="field" style={{ marginBottom: 0 }}>
+                    <label>CLI Binary (optional — used to inspect --help if installed)</label>
+                    <input
+                      placeholder="e.g. aider"
+                      value={discoverBinary}
+                      onChange={(e) => setDiscoverBinary(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div className="row" style={{ gap: 8 }}>
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={discovering}
+                    onClick={() => void handleAutoDiscoverProvider()}
+                  >
+                    {discovering ? (
+                      <>
+                        <span className="spinner" /> Extracting Commands with Active Agent...
+                      </>
+                    ) : (
+                      '✨ Auto-Discover Command Profile'
+                    )}
+                  </button>
+                  <button type="button" onClick={() => void handleCopyDiscoveryPrompt()}>
+                    📋 Copy Discovery Prompt (for External Chatbot)
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {customMode === 'import' && (
+              <div style={{ display: 'grid', gap: 10 }}>
+                <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                  <span className="muted" style={{ fontSize: 12 }}>
+                    Paste the extracted JSON profile below (from AI Auto-Discover or any external chatbot):
+                  </span>
+                  <button
+                    type="button"
+                    style={{ padding: '3px 10px', fontSize: 12 }}
+                    onClick={() => void handleCopyDiscoveryPrompt()}
+                  >
+                    📋 Copy Discovery Prompt
+                  </button>
+                </div>
+                <textarea
+                  rows={10}
+                  placeholder='{"display_name": "Aider CLI", "binary": "aider", "run_headless_template": "aider --yes --message {{prompt}}", ...}'
+                  value={importJsonText}
+                  onChange={(e) => setImportJsonText(e.target.value)}
+                />
+                <div>
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={saving || !importJsonText.trim()}
+                    onClick={() => void handleImportProfileJson()}
+                  >
+                    {saving ? 'Importing...' : '✅ Import & Save Provider Profile'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {customMode === 'manual' && (
+              <>
+                <div className="grid-2">
+                  <div className="field">
+                    <label>Display Name *</label>
+                    <input
+                      placeholder="e.g. Aider / Goose / My Agent"
+                      value={customForm.displayName}
+                      onChange={(e) => setCustomForm({ ...customForm, displayName: e.target.value })}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>CLI Binary *</label>
+                    <input
+                      placeholder="e.g. aider"
+                      value={customForm.binary}
+                      onChange={(e) => setCustomForm({ ...customForm, binary: e.target.value })}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Command Template * (use <code>{'{{prompt}}'}</code> or leave for stdin)</label>
+                    <input
+                      placeholder="e.g. aider --yes --message {{prompt}}"
+                      value={customForm.commandTemplate}
+                      onChange={(e) => setCustomForm({ ...customForm, commandTemplate: e.target.value })}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Prompt Passing Mode</label>
+                    <select
+                      value={customForm.promptMode}
+                      onChange={(e) =>
+                        setCustomForm({ ...customForm, promptMode: e.target.value as 'stdin' | 'arg' })
+                      }
+                    >
+                      <option value="arg">CLI Argument (replaces {'{{prompt}}'} or appends)</option>
+                      <option value="stdin">Standard Input (stdin)</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label>Login Command (optional)</label>
+                    <input
+                      placeholder="e.g. aider --login"
+                      value={customForm.loginCommand}
+                      onChange={(e) => setCustomForm({ ...customForm, loginCommand: e.target.value })}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Install Command (optional)</label>
+                    <input
+                      placeholder="e.g. pip install aider-chat"
+                      value={customForm.installCommand}
+                      onChange={(e) => setCustomForm({ ...customForm, installCommand: e.target.value })}
+                    />
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={saving}
+                  onClick={() => void handleAddCustomProvider()}
+                >
+                  Save Custom Provider
+                </button>
+              </>
+            )}
           </div>
         )}
 
@@ -497,7 +710,7 @@ export function GlobalSettingsPage({
                         )}
                       </button>
                     )}
-                    {p.status.available && (
+                    {p.status.available && !p.status.authenticated && (
                       <button
                         type="button"
                         className="primary"
@@ -508,11 +721,36 @@ export function GlobalSettingsPage({
                         {isOpeningLogin ? 'Opening...' : '🔐 Open Login Terminal'}
                       </button>
                     )}
-                    <code style={{ fontSize: 12 }}>{p.loginCommand}</code>
+                    {p.status.available && p.status.authenticated && (
+                      <button
+                        type="button"
+                        disabled={isOpeningLogin}
+                        style={{ padding: '4px 10px', fontSize: 12 }}
+                        onClick={() => void handleOpenLogout(p.id)}
+                      >
+                        {isOpeningLogin ? 'Opening...' : '🚪 Logout / Switch Account'}
+                      </button>
+                    )}
                     <button
                       type="button"
                       style={{ padding: '3px 8px', fontSize: 11.5 }}
-                      onClick={() => copyCmd(p.id, p.loginCommand)}
+                      onClick={() =>
+                        setExpandedProfileId((prev) => (prev === p.id ? null : p.id))
+                      }
+                    >
+                      {expandedProfileId === p.id ? 'Hide Profile' : '⚙️ Command Profile'}
+                    </button>
+                    <button
+                      type="button"
+                      style={{ padding: '3px 8px', fontSize: 11.5 }}
+                      onClick={() =>
+                        copyCmd(
+                          p.id,
+                          p.status.authenticated && p.logoutCommand
+                            ? p.logoutCommand
+                            : p.loginCommand,
+                        )
+                      }
                     >
                       {copiedId === p.id ? '✓ Copied' : 'Copy Cmd'}
                     </button>
@@ -529,6 +767,14 @@ export function GlobalSettingsPage({
                     )}
                   </div>
                 </div>
+                {expandedProfileId === p.id && (
+                  <ProviderProfileEditor
+                    provider={p}
+                    onSaved={(next) => setProviders(next)}
+                    onError={setBannerError}
+                    onSuccess={setBannerSuccess}
+                  />
+                )}
                 {log && (
                   <pre
                     style={{

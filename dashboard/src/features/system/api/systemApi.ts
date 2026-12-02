@@ -34,11 +34,38 @@ export interface SystemSettings {
   defaultDocsProvider: AgentProviderId;
 }
 
+export interface ProviderCommandProfile {
+  provider_id: string;
+  display_name: string;
+  binary: string;
+  is_builtin: number;
+  install_cmd: string | null;
+  version_cmd: string;
+  auth_check_cmd: string | null;
+  auth_logged_in_regex: string | null;
+  login_cmd: string;
+  logout_cmd: string | null;
+  run_headless_template: string;
+  run_readonly_template: string | null;
+  run_json_schema_template: string | null;
+  resume_session_template: string | null;
+  list_models_cmd: string | null;
+  quota_check_cmd: string | null;
+  output_format: string;
+  prompt_mode: 'stdin' | 'arg';
+  detected_cli_version: string | null;
+  is_authenticated: number;
+  auth_method: string | null;
+  profile_status: string;
+  last_checked_at: string | null;
+}
+
 export interface ProviderHealthEntry {
   id: AgentProviderId;
   displayName: string;
   binary: string;
   loginCommand: string;
+  logoutCommand: string | null;
   installCommand: string | null;
   installNote: string;
   apiKeyHint: string;
@@ -46,6 +73,7 @@ export interface ProviderHealthEntry {
   isCustom?: boolean;
   commandTemplate?: string;
   promptMode?: 'stdin' | 'arg';
+  profile?: ProviderCommandProfile | null;
   capabilities: {
     supportsSessionResume: boolean;
     supportsNativeJsonSchema: boolean;
@@ -149,6 +177,57 @@ export function deleteCustomProvider(providerId: string) {
   return apiFetch<{ providers: ProviderHealthEntry[] }>(
     `/system/providers/custom/${encodeURIComponent(providerId)}`,
     { method: 'DELETE' },
+  );
+}
+
+export function openProviderLogoutTerminal(providerId: AgentProviderId) {
+  return apiFetch<{
+    opened: boolean;
+    terminal?: string;
+    headless?: boolean;
+    logoutCommand: string;
+    message: string;
+  }>(`/system/providers/${providerId}/logout-terminal`, { method: 'POST' });
+}
+
+export function getProviderDiscoveryPrompt(name: string) {
+  return apiFetch<{ prompt: string }>(
+    `/system/providers/discovery-prompt?name=${encodeURIComponent(name)}`,
+  );
+}
+
+export function discoverProviderProfile(providerName: string, binary?: string) {
+  return apiFetch<{
+    needsManual: boolean;
+    usedProvider: string | null;
+    discoveryPrompt: string;
+    proposedProfile: Record<string, unknown> | null;
+  }>('/system/providers/discover', {
+    method: 'POST',
+    body: JSON.stringify({ providerName, binary }),
+  });
+}
+
+export function importProviderProfileJson(profileJson: string | Record<string, unknown>) {
+  return apiFetch<{ profile: ProviderCommandProfile; providers: ProviderHealthEntry[] }>(
+    '/system/providers/import-profile',
+    {
+      method: 'POST',
+      body: JSON.stringify({ profileJson }),
+    },
+  );
+}
+
+export function updateProviderProfile(
+  providerId: string,
+  patch: Partial<ProviderCommandProfile>,
+) {
+  return apiFetch<{ profile: ProviderCommandProfile; providers: ProviderHealthEntry[] }>(
+    `/system/providers/${encodeURIComponent(providerId)}/profile`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    },
   );
 }
 

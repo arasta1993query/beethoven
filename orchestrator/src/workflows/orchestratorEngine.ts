@@ -15,6 +15,10 @@ import {
   advanceBudgetCheckpoint,
   evaluateProjectBudget,
 } from '../services/costService.js';
+import {
+  buildProviderDiscoveryPrompt,
+  discoverProviderProfileWithAdapter,
+} from '../services/providerProfileService.js';
 import { config } from '../config/env.js';
 import { query, withTransaction } from '../db/pool.js';
 import { gitService } from '../git/gitService.js';
@@ -219,6 +223,30 @@ export class OrchestratorEngine {
 
   async checkAllProvidersHealth() {
     return this.providerRegistry.checkAllHealth();
+  }
+
+  async discoverProviderProfile(providerName: string, binaryHint?: string) {
+    const active = await this.providerRegistry.findFirstAuthenticatedAdapter();
+    if (!active) {
+      return {
+        needsManual: true,
+        usedProvider: null,
+        discoveryPrompt: buildProviderDiscoveryPrompt(providerName),
+        proposedProfile: null,
+      };
+    }
+    const { proposedProfile } = await discoverProviderProfileWithAdapter({
+      providerName,
+      binaryHint,
+      adapter: active.adapter,
+      workingDir: process.cwd(),
+    });
+    return {
+      needsManual: false,
+      usedProvider: active.providerId,
+      discoveryPrompt: buildProviderDiscoveryPrompt(providerName),
+      proposedProfile,
+    };
   }
 
   private resolveProviderForPhase(

@@ -38,11 +38,18 @@ import {
   installProviderCli,
   isValidProviderId,
   openProviderLoginTerminal,
+  openProviderLogoutTerminal,
 } from '../services/providerSetupService.js';
 import {
   deleteCustomProvider,
   upsertCustomProvider,
 } from '../services/customProviderService.js';
+import {
+  buildProviderDiscoveryPrompt,
+  deleteProviderProfileRow,
+  importProviderProfileFromJson,
+  updateProviderProfile,
+} from '../services/providerProfileService.js';
 import { listTelegramAudit } from '../services/telegramAuditService.js';
 import { telegramBotService } from '../services/telegramBotService.js';
 import type { OrchestratorEngine } from '../workflows/orchestratorEngine.js';
@@ -1240,6 +1247,62 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
     res.json({ providers });
   });
 
+  router.get('/system/providers/discovery-prompt', (req, res) => {
+    const name = typeof req.query.name === 'string' && req.query.name.trim()
+      ? req.query.name.trim()
+      : 'My AI Coding CLI';
+    res.json({ prompt: buildProviderDiscoveryPrompt(name) });
+  });
+
+  router.post('/system/providers/discover', async (req, res) => {
+    const { providerName, binary } = req.body || {};
+    if (typeof providerName !== 'string' || !providerName.trim()) {
+      res.status(400).json({ error: 'providerName is required' });
+      return;
+    }
+    const result = await engine.discoverProviderProfile(
+      providerName.trim(),
+      typeof binary === 'string' ? binary.trim() : undefined,
+    );
+    res.json(result);
+  });
+
+  router.post('/system/providers/import-profile', async (req, res) => {
+    const { profileJson } = req.body || {};
+    if (!profileJson) {
+      res.status(400).json({ error: 'profileJson (string or object) is required' });
+      return;
+    }
+    const imported = await importProviderProfileFromJson(profileJson);
+    const providers = await engine.checkAllProvidersHealth();
+    res.status(201).json({ profile: imported, providers });
+  });
+
+  router.patch('/system/providers/:id/profile', async (req, res) => {
+    const providerId = req.params.id;
+    if (!isValidProviderId(providerId)) {
+      res.status(400).json({ error: `Unknown provider: ${providerId}` });
+      return;
+    }
+    const updated = await updateProviderProfile(providerId, req.body || {});
+    if (!updated) {
+      res.status(404).json({ error: 'Provider profile not found' });
+      return;
+    }
+    const providers = await engine.checkAllProvidersHealth();
+    res.json({ profile: updated, providers });
+  });
+
+  router.post('/system/providers/:id/logout-terminal', async (req, res) => {
+    const providerId = req.params.id;
+    if (!isValidProviderId(providerId)) {
+      res.status(400).json({ error: `Unknown provider: ${providerId}` });
+      return;
+    }
+    const result = await openProviderLogoutTerminal(providerId);
+    res.json(result);
+  });
+
   router.post('/system/providers/custom', async (req, res) => {
     const {
       id,
@@ -1278,6 +1341,7 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
 
   router.delete('/system/providers/custom/:id', async (req, res) => {
     await deleteCustomProvider(req.params.id);
+    await deleteProviderProfileRow(req.params.id);
     const providers = await engine.checkAllProvidersHealth();
     res.json({ providers });
   });
