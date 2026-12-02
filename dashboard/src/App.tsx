@@ -13,6 +13,7 @@ import {
   AnalyticsPage,
   ApprovalsPage,
   ExecutionPage,
+  GlobalSettingsPage,
   LoginPage,
   LogsPage,
   NewProjectPage,
@@ -90,7 +91,9 @@ export function App() {
         pendingApprovalsCount={pendingApprovalsCount}
         unreadNotifsCount={unreadNotifsCount}
         isTelegramActive={router.tab === 'telegram'}
+        isGlobalSettingsActive={router.tab === 'system-settings'}
         onToggleActivity={() => live.setActivityOpen((v) => !v)}
+        onOpenGlobalSettings={() => router.navigateTab('system-settings')}
         onOpenTelegram={() => router.navigateTab('telegram')}
         onOpenApprovals={() => router.navigateTab('approvals')}
         onOpenNotifications={() => router.navigateTab('notifications')}
@@ -107,7 +110,11 @@ export function App() {
           onNewProject={() => router.navigateTab('new')}
           onSelectProject={(projectId) => {
             const nextTab =
-              router.tab === 'new' || router.tab === 'telegram' ? 'execution' : router.tab;
+              router.tab === 'new' ||
+              router.tab === 'telegram' ||
+              router.tab === 'system-settings'
+                ? 'execution'
+                : router.tab;
             router.navigate(projectId, nextTab);
           }}
         />
@@ -207,6 +214,14 @@ export function App() {
               runAction={data.runAction}
               setBannerSuccess={data.setBannerSuccess}
               onOpenGlobalTelegram={() => router.navigateTab('telegram')}
+            />
+          )}
+
+          {router.tab === 'system-settings' && (
+            <GlobalSettingsPage
+              setBannerError={data.setBannerError}
+              setBannerSuccess={data.setBannerSuccess}
+              onOpenTelegram={() => router.navigateTab('telegram')}
             />
           )}
 

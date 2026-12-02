@@ -45,6 +45,7 @@ import {
   validateVerificationCommand,
 } from '../services/security.js';
 import { parseQuotaResetAt } from '../services/quotaResetParser.js';
+import { getSystemSettings } from '../services/systemSettingsService.js';
 import { extractCoveredTestScenarios } from '../services/testCoverageExtractor.js';
 import {
   cleanupOrphanWorktreeProcesses,
@@ -2809,8 +2810,11 @@ export class OrchestratorEngine {
     allowedTools?: string[];
     tmpDir?: string;
   }): Promise<{ executionId: string; result: AgentExecutionResult }> {
-    // Automatically resolve project effort level & communication language directive
-    const proj = await this.getProject(params.projectId);
+    // Automatically resolve project effort level & global communication language directive
+    const [proj, sysSettings] = await Promise.all([
+      this.getProject(params.projectId),
+      getSystemSettings(),
+    ]);
     let resolvedEffort = params.effort ?? null;
     if (!resolvedEffort && proj) {
       if (params.agentType === 'codex') {
@@ -2821,7 +2825,7 @@ export class OrchestratorEngine {
         resolvedEffort = proj.claude_effort || 'medium';
       }
     }
-    const langDirective = buildLanguageDirective(proj?.response_language);
+    const langDirective = buildLanguageDirective(sysSettings.responseLanguage);
     const effectivePrompt = langDirective
       ? `${params.prompt}\n\n${langDirective}`
       : params.prompt;

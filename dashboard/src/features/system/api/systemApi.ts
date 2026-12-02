@@ -23,6 +23,21 @@ export function discoverLocalRepos() {
   return apiFetch<{ repos: any[] }>('/system/discover-repos').catch(() => ({ repos: [] }));
 }
 
+export interface SystemSettings {
+  responseLanguage: string;
+}
+
 export function getAvailableModels() {
   return apiFetch<ModelOptions>('/system/models').catch(() => DEFAULT_MODEL_OPTIONS);
+}
+
+export function getSystemSettings() {
+  return apiFetch<SystemSettings>('/system/settings');
+}
+
+export function updateSystemSettings(payload: Partial<SystemSettings>) {
+  return apiFetch<SystemSettings>('/system/settings', {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
 }

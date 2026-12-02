@@ -46,7 +46,7 @@ export function useDashboardRouter(options?: UseDashboardRouterOptions) {
     (nextTab: DashboardTab, mode: 'push' | 'replace' = 'push') => {
       setTab(nextTab);
       tabRef.current = nextTab;
-      const isGlobal = nextTab === 'new' || nextTab === 'telegram';
+      const isGlobal = nextTab === 'new' || nextTab === 'telegram' || nextTab === 'system-settings';
       syncBrowserUrl(isGlobal ? null : selectedProjectIdRef.current, nextTab, mode);
     },
     [],
@@ -56,7 +56,8 @@ export function useDashboardRouter(options?: UseDashboardRouterOptions) {
     (projects: Array<{ id: string }>) => {
       const currentProjectId = selectedProjectIdRef.current;
       const currentTab = tabRef.current;
-      const isGlobal = currentTab === 'new' || currentTab === 'telegram';
+      const isGlobal =
+        currentTab === 'new' || currentTab === 'telegram' || currentTab === 'system-settings';
 
       if (projects.length > 0) {
         const hasValidSelection =
@@ -77,6 +78,7 @@ export function useDashboardRouter(options?: UseDashboardRouterOptions) {
         if (
           currentTab !== 'new' &&
           currentTab !== 'telegram' &&
+          currentTab !== 'system-settings' &&
           currentTab !== 'approvals' &&
           currentTab !== 'notifications'
         ) {
@@ -106,7 +108,7 @@ export function useDashboardRouter(options?: UseDashboardRouterOptions) {
     (projectName?: string) => {
       const tabLabel = TAB_TITLES[tab];
       document.title =
-        tab === 'new' || tab === 'telegram' || !projectName
+        tab === 'new' || tab === 'telegram' || tab === 'system-settings' || !projectName
           ? `${tabLabel} — Beethoven`
           : `${projectName} · ${tabLabel} — Beethoven`;
     },

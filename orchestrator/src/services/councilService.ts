@@ -8,6 +8,7 @@ import { eventBus, logger } from './logger.js';
 import { extractUsageMetrics } from './metricsExtractor.js';
 import { processRegistry } from './processRegistry.js';
 import { buildLanguageDirective } from './prompts.js';
+import { getSystemSettings } from './systemSettingsService.js';
 
 export interface CouncilRoleDef {
   key: string;
@@ -464,7 +465,8 @@ class CouncilService {
       });
     };
 
-    const langDirective = buildLanguageDirective(project.response_language);
+    const sysSettings = await getSystemSettings();
+    const langDirective = buildLanguageDirective(sysSettings.responseLanguage);
     const effectivePrompt = langDirective ? `${prompt}\n\n${langDirective}` : prompt;
 
     let result: AgentExecutionResult;

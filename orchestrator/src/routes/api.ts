@@ -15,6 +15,7 @@ import { COUNCIL_ROLES, councilService } from '../services/councilService.js';
 import { readExecutionLogFile } from '../services/executionLogStore.js';
 import { processRegistry } from '../services/processRegistry.js';
 import { assertAllowedRepoPath, slugify } from '../services/security.js';
+import { getSystemSettings, updateSystemSettings } from '../services/systemSettingsService.js';
 import { listTelegramAudit } from '../services/telegramAuditService.js';
 import { telegramBotService } from '../services/telegramBotService.js';
 import type { OrchestratorEngine } from '../workflows/orchestratorEngine.js';
@@ -1125,6 +1126,19 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
   });
 
   // --- Telegram Bot Settings & Members ---
+  router.get('/system/settings', async (_req, res) => {
+    const settings = await getSystemSettings();
+    res.json(settings);
+  });
+
+  router.patch('/system/settings', async (req, res) => {
+    const { responseLanguage } = req.body || {};
+    const settings = await updateSystemSettings({
+      responseLanguage: typeof responseLanguage === 'string' ? responseLanguage : undefined,
+    });
+    res.json(settings);
+  });
+
   router.get('/telegram/settings', async (_req, res) => {
     const state = await telegramBotService.getDashboardState();
     res.json(state);
