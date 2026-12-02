@@ -22,8 +22,8 @@ export function buildLanguageDirective(responseLanguage?: string | null): string
     return 'COMMUNICATION LANGUAGE: Write all human-facing explanations, summaries, review feedback, meeting minutes, and questions in English.';
   }
   return [
-    `COMMUNICATION LANGUAGE: Write all human-facing responses, explanations, executive summaries, Meeting Minutes, and questions to the user in ${label}.`,
-    'CRITICAL — AGENT-TO-AGENT & TECHNICAL FIELDS MUST STAY IN ENGLISH: Keep all internal agent-to-agent instructions (`implementationPrompt`, `fixPrompt`, `acceptanceCriteria`, verification commands), source code, file paths, symbol names, git commits, and JSON keys strictly in concise technical English.',
+    `COMMUNICATION LANGUAGE: Write all human-facing responses, explanations, executive summaries, Meeting Minutes, questions to the user, AND all Human Action Tasks (\`executor: "human"\` — specifically their \`title\`, \`description\`, and every item in \`humanChecklist\`) in ${label}.`,
+    'CRITICAL — AGENT-TO-AGENT & TECHNICAL FIELDS MUST STAY IN ENGLISH: Keep all internal AI-worker instructions (`implementationPrompt`, `fixPrompt`, `acceptanceCriteria`, verification commands for `executor: "codex"` tasks), source code, file paths, config keys, symbol names, git commits, and JSON keys strictly in concise technical English.',
   ].join('\n');
 }
 
@@ -164,7 +164,7 @@ export function buildMultiMilestonePlanningPrompt(params: {
     '- TOKEN EFFICIENCY: Keep each task atomic and tightly scoped (~5–10 files, completable in <5 minutes). Split large features or big E2E/acceptance suites into 2 smaller tasks to avoid O(N²) context cache growth.',
     '- HYBRID HUMAN + AI TASKS: Separate real-world external/ops/legal/account tasks from coding tasks:',
     '  * Set executor: "codex" (AI worker) for all code, IaC (Docker/Nginx/CI/backup scripts), tests, security audits, and docs.',
-    '  * Set executor: "human" ONLY for external actions an AI cannot perform (e.g., purchasing/provisioning a VPS, setting DNS, legal/business sign-offs, store developer console uploads, physical iOS Mac setup). Provide a concrete step-by-step humanChecklist array and keep independent AI tasks parallelizable so AI work is never blocked unnecessarily!',
+    '  * Set executor: "human" ONLY for external actions an AI cannot perform (e.g., purchasing/provisioning a VPS, setting DNS, legal/business sign-offs, store developer console uploads, physical iOS Mac setup). Provide a concrete step-by-step humanChecklist array written in the user\'s configured communication language (keeping code/config keys/file paths in English), and keep independent AI tasks parallelizable so AI work is never blocked unnecessarily!',
     ...buildProviderAwareRoutingInstructions(params.providerContext),
     '- Return strictly valid JSON matching the required schema.',
   ]
@@ -190,7 +190,7 @@ export function buildPlanningPrompt(params: {
     '',
     'Requirements for the task breakdown:',
     '- Break the milestone into atomic, verifiable tasks (~5–10 files each, <5 minutes) with clear dependencies (using taskId references). Split large features so agent context stays compact.',
-    '- Set executor: "codex" (AI worker) for code/IaC/tests/docs, and executor: "human" (with a clear step-by-step humanChecklist) ONLY for real-world external actions (provisioning VPS/DNS, legal/business approvals, app store console submissions). Keep independent AI tasks parallelizable.',
+    '- Set executor: "codex" (AI worker) for code/IaC/tests/docs, and executor: "human" (with a clear step-by-step humanChecklist, title, and description written in the user\'s configured communication language while keeping code/config keys/file paths in English) ONLY for real-world external actions (provisioning VPS/DNS, legal/business approvals, app store console submissions). Keep independent AI tasks parallelizable.',
     '- Mark independent tasks with non-overlapping file scopes as parallelizable: true.',
     '- Specify allowedFiles when possible so parallel workers do not collide.',
     '- Provide concrete acceptanceCriteria and verificationCommands that match the project stack.',
