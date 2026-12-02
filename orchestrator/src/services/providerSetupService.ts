@@ -1,0 +1,239 @@
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+import {
+  type AgentProviderId,
+  PROVIDER_DEFINITIONS,
+  VALID_PROVIDER_IDS,
+} from '../adapters/providerRegistry.js';
+import { eventBus } from './logger.js';
+
+const execFileAsync = promisify(execFile);
+
+export interface ProviderInstallSpec {
+  installCommand: string | null;
+  installNote: string;
+}
+
+export const PROVIDER_INSTALL_SPECS: Record<AgentProviderId, ProviderInstallSpec> = {
+  claude: {
+    installCommand: 'npm install -g @anthropic-ai/claude-code',
+    installNote: 'Installs Claude Code CLI globally via npm.',
+  },
+  codex: {
+    installCommand: 'npm install -g @openai/codex',
+    installNote: 'Installs OpenAI Codex CLI globally via npm.',
+  },
+  gemini: {
+    installCommand: 'npm install -g @google/gemini-cli',
+    installNote: 'Installs Google Gemini CLI globally via npm.',
+  },
+  antigravity: {
+    installCommand: null,
+    installNote: 'Install Antigravity CLI (agy) from https://antigravity.google.',
+  },
+  opencode: {
+    installCommand: 'npm install -g opencode-ai',
+    installNote: 'Installs OpenCode multi-provider CLI globally via npm.',
+  },
+};
+
+export function isValidProviderId(id: string): id is AgentProviderId {
+  return VALID_PROVIDER_IDS.includes(id as AgentProviderId);
+}
+
+export async function installProviderCli(providerId: AgentProviderId): Promise<{
+  ok: boolean;
+  exitCode: number | null;
+  output: string;
+  durationMs: number;
+  installCommand: string | null;
+}> {
+  const spec = PROVIDER_INSTALL_SPECS[providerId];
+  if (!spec.installCommand) {
+    return {
+      ok: false,
+      exitCode: 1,
+      output: spec.installNote,
+      durationMs: 0,
+      installCommand: null,
+    };
+  }
+
+  const startedAt = Date.now();
+  return new Promise((resolve) => {
+    let output = `$ ${spec.installCommand}\n`;
+    const child = spawn('bash', ['-lc', spec.installCommand!], {
+      env: { ...process.env, CI: 'true' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    const onChunk = (buf: Buffer) => {
+      const text = buf.toString('utf8');
+      output += text;
+      eventBus.emitEvent({
+        type: 'provider.install.output',
+        payload: { providerId, chunk: text },
+      });
+    };
+
+    child.stdout.on('data', onChunk);
+    child.stderr.on('data', onChunk);
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      resolve({
+        ok: false,
+        exitCode: null,
+        output: `${output}\n[Timed out after 5 minutes]`,
+        durationMs: Date.now() - startedAt,
+        installCommand: spec.installCommand,
+      });
+    }, 5 * 60 * 1000);
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      resolve({
+        ok: false,
+        exitCode: null,
+        output: `${output}\n${err.message}`,
+        durationMs: Date.now() - startedAt,
+        installCommand: spec.installCommand,
+      });
+    });
+
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({
+        ok: code === 0,
+        exitCode: code,
+        output,
+        durationMs: Date.now() - startedAt,
+        installCommand: spec.installCommand,
+      });
+    });
+  });
+}
+
+async function resolveDesktopEnv(): Promise<NodeJS.ProcessEnv> {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (process.platform !== 'linux') return env;
+  if (env.DISPLAY || env.WAYLAND_DISPLAY) return env;
+
+  // When running inside systemd --user, DISPLAY/WAYLAND_DISPLAY live in the user manager environment
+  try {
+    const { stdout } = await execFileAsync('systemctl', ['--user', 'show-environment'], {
+      timeout: 3_000,
+    });
+    for (const line of stdout.split('\n')) {
+      const idx = line.indexOf('=');
+      if (idx <= 0) continue;
+      const k = line.slice(0, idx);
+      const v = line.slice(idx + 1);
+      if (
+        k === 'DISPLAY' ||
+        k === 'WAYLAND_DISPLAY' ||
+        k === 'XAUTHORITY' ||
+        k === 'DBUS_SESSION_BUS_ADDRESS' ||
+        k === 'XDG_RUNTIME_DIR'
+      ) {
+        if (!env[k] && v) env[k] = v;
+      }
+    }
+  } catch {
+    // non-systemd or headless
+  }
+  return env;
+}
+
+async function commandExists(bin: string): Promise<boolean> {
+  try {
+    await execFileAsync('which', [bin], { timeout: 2_000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function openProviderLoginTerminal(providerId: AgentProviderId): Promise<{
+  opened: boolean;
+  terminal?: string;
+  headless?: boolean;
+  loginCommand: string;
+  message: string;
+}> {
+  const def = PROVIDER_DEFINITIONS[providerId];
+  const loginCommand = def.loginCommand;
+  const shellScript = [
+    `echo "=== Beethoven — ${def.displayName} Login ==="`,
+    `echo "Running: ${loginCommand}"`,
+    `echo ""`,
+    loginCommand,
+    `echo ""`,
+    `echo "Done! Return to Beethoven Dashboard and click Refresh Status."`,
+    `exec \${SHELL:-bash}`,
+  ].join('; ');
+
+  if (process.platform === 'darwin') {
+    const escaped = shellScript.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    const child = spawn(
+      'osascript',
+      ['-e', `tell application "Terminal" to do script "${escaped}"`, '-e', 'tell application "Terminal" to activate'],
+      { detached: true, stdio: 'ignore' },
+    );
+    child.unref();
+    return {
+      opened: true,
+      terminal: 'Terminal.app',
+      loginCommand,
+      message: `Opened macOS Terminal for ${def.displayName} login.`,
+    };
+  }
+
+  const desktopEnv = await resolveDesktopEnv();
+  if (!desktopEnv.DISPLAY && !desktopEnv.WAYLAND_DISPLAY) {
+    return {
+      opened: false,
+      headless: true,
+      loginCommand,
+      message: `Headless environment detected (no GUI display). Run \`${loginCommand}\` directly in your SSH terminal.`,
+    };
+  }
+
+  const candidates: Array<{ bin: string; args: string[] }> = [
+    { bin: 'gnome-terminal', args: ['--', 'bash', '-lc', shellScript] },
+    { bin: 'konsole', args: ['-e', 'bash', '-lc', shellScript] },
+    { bin: 'xfce4-terminal', args: ['--command', `bash -lc "${shellScript.replace(/"/g, '\\"')}"`] },
+    { bin: 'kitty', args: ['bash', '-lc', shellScript] },
+    { bin: 'alacritty', args: ['-e', 'bash', '-lc', shellScript] },
+    { bin: 'x-terminal-emulator', args: ['-e', 'bash', '-lc', shellScript] },
+    { bin: 'xterm', args: ['-e', 'bash', '-lc', shellScript] },
+  ];
+
+  for (const c of candidates) {
+    if (await commandExists(c.bin)) {
+      const child = spawn(c.bin, c.args, {
+        env: desktopEnv,
+        detached: true,
+        stdio: 'ignore',
+      });
+      child.unref();
+      return {
+        opened: true,
+        terminal: c.bin,
+        loginCommand,
+        message: `Opened ${c.bin} with \`${loginCommand}\`. Complete login there, then click Refresh Status.`,
+      };
+    }
+  }
+
+  return {
+    opened: false,
+    headless: true,
+    loginCommand,
+    message: `No supported desktop terminal emulator found. Run \`${loginCommand}\` in your terminal.`,
+  };
+}

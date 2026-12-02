@@ -20,7 +20,8 @@ export interface LiveEvent {
     | 'approval.resolved'
     | 'project.updated'
     | 'verification.command'
-    | 'verification.summary';
+    | 'verification.summary'
+    | 'provider.install.output';
   projectId?: string;
   taskId?: string;
   executionId?: string;

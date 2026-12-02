@@ -6,6 +6,7 @@ import {
   extractJsonObjectFromText,
   wrapPromptWithJsonSchemaFallback,
 } from './genericCliAdapter.js';
+import { PROVIDER_INSTALL_SPECS } from '../services/providerSetupService.js';
 import type {
   AgentExecutionResult,
   AgentRunOptions,
@@ -67,6 +68,8 @@ export interface ProviderHealthEntry {
   displayName: string;
   binary: string;
   loginCommand: string;
+  installCommand: string | null;
+  installNote: string;
   apiKeyHint: string;
   docsUrl: string;
   capabilities: ProviderDefinition['capabilities'];
@@ -95,12 +98,15 @@ export class AgentProviderRegistry {
     const entries = await Promise.all(
       VALID_PROVIDER_IDS.map(async (id) => {
         const def = PROVIDER_DEFINITIONS[id];
+        const spec = PROVIDER_INSTALL_SPECS[id];
         const status = await this.adapters[id].checkAuthStatus();
         return {
           id,
           displayName: def.displayName,
           binary: def.binary,
           loginCommand: def.loginCommand,
+          installCommand: spec.installCommand,
+          installNote: spec.installNote,
           apiKeyHint: def.apiKeyHint,
           docsUrl: def.docsUrl,
           capabilities: def.capabilities,

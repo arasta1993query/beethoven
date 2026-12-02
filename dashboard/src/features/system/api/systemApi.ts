@@ -39,6 +39,8 @@ export interface ProviderHealthEntry {
   displayName: string;
   binary: string;
   loginCommand: string;
+  installCommand: string | null;
+  installNote: string;
   apiKeyHint: string;
   docsUrl: string;
   capabilities: {
@@ -99,6 +101,27 @@ export function getAvailableModels() {
 
 export function getProvidersHealth() {
   return apiFetch<{ providers: ProviderHealthEntry[] }>('/system/providers');
+}
+
+export function installProviderCli(providerId: AgentProviderId) {
+  return apiFetch<{
+    ok: boolean;
+    exitCode: number | null;
+    output: string;
+    durationMs: number;
+    installCommand: string | null;
+    providers: ProviderHealthEntry[];
+  }>(`/system/providers/${providerId}/install`, { method: 'POST' });
+}
+
+export function openProviderLoginTerminal(providerId: AgentProviderId) {
+  return apiFetch<{
+    opened: boolean;
+    terminal?: string;
+    headless?: boolean;
+    loginCommand: string;
+    message: string;
+  }>(`/system/providers/${providerId}/login-terminal`, { method: 'POST' });
 }
 
 export function getProjectCosts(projectId: string) {

@@ -34,6 +34,11 @@ import {
   verifyBrokerToken,
 } from '../services/brokerService.js';
 import { getProjectCostSummary } from '../services/costService.js';
+import {
+  installProviderCli,
+  isValidProviderId,
+  openProviderLoginTerminal,
+} from '../services/providerSetupService.js';
 import { listTelegramAudit } from '../services/telegramAuditService.js';
 import { telegramBotService } from '../services/telegramBotService.js';
 import type { OrchestratorEngine } from '../workflows/orchestratorEngine.js';
@@ -1229,6 +1234,27 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
   router.get('/system/providers', async (_req, res) => {
     const providers = await engine.checkAllProvidersHealth();
     res.json({ providers });
+  });
+
+  router.post('/system/providers/:id/install', async (req, res) => {
+    const providerId = req.params.id;
+    if (!isValidProviderId(providerId)) {
+      res.status(400).json({ error: `Unknown provider: ${providerId}` });
+      return;
+    }
+    const result = await installProviderCli(providerId);
+    const providers = await engine.checkAllProvidersHealth();
+    res.status(result.ok ? 200 : 500).json({ ...result, providers });
+  });
+
+  router.post('/system/providers/:id/login-terminal', async (req, res) => {
+    const providerId = req.params.id;
+    if (!isValidProviderId(providerId)) {
+      res.status(400).json({ error: `Unknown provider: ${providerId}` });
+      return;
+    }
+    const result = await openProviderLoginTerminal(providerId);
+    res.json(result);
   });
 
   router.patch('/system/settings', async (req, res) => {

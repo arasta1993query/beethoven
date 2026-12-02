@@ -3,6 +3,8 @@ import {
   type AgentProviderId,
   getProvidersHealth,
   getSystemSettings,
+  installProviderCli,
+  openProviderLoginTerminal,
   type ProviderHealthEntry,
   updateSystemSettings,
 } from '../features/system/api/systemApi';
@@ -35,6 +37,9 @@ export function GlobalSettingsPage({
   const [defaultDocsProvider, setDefaultDocsProvider] = useState<AgentProviderId>('claude');
   const [providers, setProviders] = useState<ProviderHealthEntry[]>([]);
   const [copiedId, setCopiedId] = useState('');
+  const [installingId, setInstallingId] = useState<AgentProviderId | null>(null);
+  const [installLogs, setInstallLogs] = useState<Record<string, { ok: boolean; output: string }>>({});
+  const [openingLoginId, setOpeningLoginId] = useState<AgentProviderId | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
@@ -89,6 +94,49 @@ export function GlobalSettingsPage({
     navigator.clipboard?.writeText(cmd).catch(() => {});
     setCopiedId(id);
     setTimeout(() => setCopiedId(''), 1800);
+  }
+
+  async function handleInstall(providerId: AgentProviderId) {
+    setInstallingId(providerId);
+    setBannerError('');
+    setBannerSuccess('');
+    try {
+      const res = await installProviderCli(providerId);
+      setInstallLogs((prev) => ({
+        ...prev,
+        [providerId]: { ok: res.ok, output: res.output },
+      }));
+      if (res.providers) setProviders(res.providers);
+      if (res.ok) {
+        setBannerSuccess(`Installed ${providerId} CLI successfully! Now click Open Login Terminal to authenticate.`);
+      } else {
+        setBannerError(`Install failed for ${providerId} (exit ${res.exitCode ?? '?'}). See output below.`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setInstallLogs((prev) => ({ ...prev, [providerId]: { ok: false, output: msg } }));
+      setBannerError(msg);
+    } finally {
+      setInstallingId(null);
+    }
+  }
+
+  async function handleOpenLogin(providerId: AgentProviderId) {
+    setOpeningLoginId(providerId);
+    setBannerError('');
+    setBannerSuccess('');
+    try {
+      const res = await openProviderLoginTerminal(providerId);
+      if (res.opened) {
+        setBannerSuccess(res.message);
+      } else {
+        setBannerError(res.message);
+      }
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setOpeningLoginId(null);
+    }
   }
 
   return (
@@ -249,47 +297,98 @@ export function GlobalSettingsPage({
         </div>
 
         <div style={{ display: 'grid', gap: 10 }}>
-          {providers.map((p) => (
-            <div
-              key={p.id}
-              className="card"
-              style={{ background: 'var(--bg-elevated)', marginBottom: 0, padding: '12px 14px' }}
-            >
-              <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                <div>
-                  <strong>{p.displayName}</strong>{' '}
-                  <span
-                    className={
-                      p.status.available && p.status.authenticated
-                        ? 'badge ok'
+          {providers.map((p) => {
+            const log = installLogs[p.id];
+            const isInstalling = installingId === p.id;
+            const isOpeningLogin = openingLoginId === p.id;
+            return (
+              <div
+                key={p.id}
+                className="card"
+                style={{ background: 'var(--bg-elevated)', marginBottom: 0, padding: '12px 14px' }}
+              >
+                <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                  <div>
+                    <strong>{p.displayName}</strong>{' '}
+                    <span
+                      className={
+                        p.status.available && p.status.authenticated
+                          ? 'badge ok'
+                          : p.status.available
+                            ? 'badge warn'
+                            : 'badge'
+                      }
+                    >
+                      {p.status.available && p.status.authenticated
+                        ? `Ready (${p.status.method})`
                         : p.status.available
-                          ? 'badge warn'
-                          : 'badge'
-                    }
-                  >
-                    {p.status.available && p.status.authenticated
-                      ? `Ready (${p.status.method})`
-                      : p.status.available
-                        ? 'Auth Needed'
-                        : 'Not Installed'}
-                  </span>
-                  <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                    {p.status.details || p.apiKeyHint}
+                          ? 'Auth Needed'
+                          : 'Not Installed'}
+                    </span>
+                    <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                      {p.status.details || p.apiKeyHint}
+                    </div>
+                  </div>
+                  <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                    {!p.status.available && p.installCommand && (
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={isInstalling || installingId !== null}
+                        style={{ padding: '4px 10px', fontSize: 12 }}
+                        onClick={() => void handleInstall(p.id)}
+                      >
+                        {isInstalling ? (
+                          <>
+                            <span className="spinner" /> Installing...
+                          </>
+                        ) : (
+                          '⬇️ Install CLI'
+                        )}
+                      </button>
+                    )}
+                    {p.status.available && (
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={isOpeningLogin}
+                        style={{ padding: '4px 10px', fontSize: 12 }}
+                        onClick={() => void handleOpenLogin(p.id)}
+                      >
+                        {isOpeningLogin ? 'Opening...' : '🔐 Open Login Terminal'}
+                      </button>
+                    )}
+                    <code style={{ fontSize: 12 }}>{p.loginCommand}</code>
+                    <button
+                      type="button"
+                      style={{ padding: '3px 8px', fontSize: 11.5 }}
+                      onClick={() => copyCmd(p.id, p.loginCommand)}
+                    >
+                      {copiedId === p.id ? '✓ Copied' : 'Copy Cmd'}
+                    </button>
                   </div>
                 </div>
-                <div className="row" style={{ gap: 6 }}>
-                  <code style={{ fontSize: 12 }}>{p.loginCommand}</code>
-                  <button
-                    type="button"
-                    style={{ padding: '3px 8px', fontSize: 11.5 }}
-                    onClick={() => copyCmd(p.id, p.loginCommand)}
+                {log && (
+                  <pre
+                    style={{
+                      marginTop: 10,
+                      marginBottom: 0,
+                      padding: 10,
+                      borderRadius: 6,
+                      maxHeight: 200,
+                      overflowY: 'auto',
+                      fontSize: 11.5,
+                      background: 'rgba(15, 23, 42, 0.85)',
+                      border: `1px solid ${log.ok ? 'rgba(52,211,153,0.35)' : 'rgba(248,113,113,0.4)'}`,
+                      whiteSpace: 'pre-wrap',
+                    }}
                   >
-                    {copiedId === p.id ? '✓ Copied' : 'Copy Login Cmd'}
-                  </button>
-                </div>
+                    {log.output}
+                  </pre>
+                )}
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
     </div>
