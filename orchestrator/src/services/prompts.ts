@@ -78,6 +78,54 @@ export function buildRoadmapDiscoveryPrompt(params: {
   ].join('\n');
 }
 
+export interface ProviderRoutingPromptContext {
+  implementerProvider?: string;
+  implementerModel?: string | null;
+  reviewerProvider?: string;
+  reviewerModel?: string | null;
+  availableImplementerModels?: string[];
+  availableReviewerModels?: string[];
+}
+
+function buildProviderAwareRoutingInstructions(ctx?: ProviderRoutingPromptContext): string[] {
+  const implProv = ctx?.implementerProvider || 'codex';
+  const revProv = ctx?.reviewerProvider || 'claude';
+  const implModels = (ctx?.availableImplementerModels || []).filter(Boolean);
+  const revModels = (ctx?.availableReviewerModels || []).filter(Boolean);
+
+  const lines: string[] = [
+    `- SMART PROVIDER-AWARE MODEL & EFFORT ROUTING (Configured Implementer: "${implProv}"${ctx?.implementerModel ? ` default="${ctx.implementerModel}"` : ''}; Configured Reviewer: "${revProv}"${ctx?.reviewerModel ? ` default="${ctx.reviewerModel}"` : ''}):`,
+    `  * codexEffort (Implementer effort): "low" for routine UI/CRUD/wiring/tests/config, "medium" for complex feature/sync/security modules. Avoid "high" (uses ~4x more quota/cost).`,
+  ];
+
+  if (implModels.length > 0) {
+    lines.push(
+      `  * codexModel (Implementer model for "${implProv}"): optionally pick from [${implModels.slice(0, 12).join(', ')}], or omit to use the project default${ctx?.implementerModel ? ` ("${ctx.implementerModel}")` : ''}. NEVER emit a model belonging to a different provider.`,
+    );
+  } else {
+    lines.push(
+      `  * codexModel: omit (leave unset) so Beethoven uses the configured default model for "${implProv}".`,
+    );
+  }
+
+  if (revProv === 'claude') {
+    lines.push(
+      `  * reviewModel (Reviewer model for "claude"): "sonnet" for low/medium routine tasks (~5x cheaper), "opus" ONLY for high-complexity/security/core-architecture tasks.`,
+    );
+  } else if (revModels.length > 0) {
+    lines.push(
+      `  * reviewModel (Reviewer model for "${revProv}"): pick ONLY from [${revModels.slice(0, 12).join(', ')}] (use lighter/faster model for routine tasks and strongest model for security/architecture tasks), or omit to use the project default${ctx?.reviewerModel ? ` ("${ctx.reviewerModel}")` : ''}. Do NOT emit Claude model names like "sonnet" or "opus"!`,
+    );
+  } else {
+    lines.push(
+      `  * reviewModel: omit (leave unset) so Beethoven uses the configured default model for "${revProv}". Do NOT emit Claude model names like "sonnet" or "opus"!`,
+    );
+  }
+
+  lines.push(`  * reviewEffort: "low" for simple tasks, "medium" for standard/complex tasks.`);
+  return lines;
+}
+
 export function buildMultiMilestonePlanningPrompt(params: {
   projectName: string;
   targetMilestones: Array<{
@@ -89,6 +137,7 @@ export function buildMultiMilestonePlanningPrompt(params: {
   docsPaths: string[];
   existingTaskKeys: string[];
   maxConcurrentWorkers: number;
+  providerContext?: ProviderRoutingPromptContext;
 }): string {
   const milestoneBlock = params.targetMilestones
     .map(
@@ -97,8 +146,9 @@ export function buildMultiMilestonePlanningPrompt(params: {
     )
     .join('\n');
 
+  const implProv = params.providerContext?.implementerProvider || 'codex';
   return [
-    `Generate actionable Codex implementation tasks for project "${params.projectName}" covering the following target milestone(s):`,
+    `Generate actionable implementation tasks (implementer provider: "${implProv}") for project "${params.projectName}" covering the following target milestone(s):`,
     milestoneBlock,
     '',
     `Inspect the repository documentation (${params.docsPaths.join(', ')}) and current codebase.`,
@@ -107,18 +157,15 @@ export function buildMultiMilestonePlanningPrompt(params: {
       : '',
     '',
     'CRITICAL INSTRUCTIONS FOR PARALLEL EXECUTION:',
-    `- Up to ${params.maxConcurrentWorkers} Codex workers can run concurrently in isolated Git worktrees.`,
-    '- If 2 target milestones (or independent tasks within them) touch NON-OVERLAPPING files/modules, give them distinct non-overlapping allowedFiles and set parallelizable: true with dependencies: [] so Beethoven runs 2 Codex workers in parallel!',
+    `- Up to ${params.maxConcurrentWorkers} implementation workers can run concurrently in isolated Git worktrees.`,
+    '- If 2 target milestones (or independent tasks within them) touch NON-OVERLAPPING files/modules, give them distinct non-overlapping allowedFiles and set parallelizable: true with dependencies: [] so Beethoven runs workers in parallel!',
     '- Set each task\'s "milestoneKey" field to the exact milestoneKey it belongs to (e.g., "M2" or "M3").',
     '- Provide thorough, self-contained implementationPrompt instructions, concrete acceptanceCriteria, and valid verificationCommands for each task.',
     '- TOKEN EFFICIENCY: Keep each task atomic and tightly scoped (~5–10 files, completable in <5 minutes). Split large features or big E2E/acceptance suites into 2 smaller tasks to avoid O(N²) context cache growth.',
     '- HYBRID HUMAN + AI TASKS: Separate real-world external/ops/legal/account tasks from coding tasks:',
-    '  * Set executor: "codex" for all code, IaC (Docker/Nginx/CI/backup scripts), tests, security audits, and docs.',
-    '  * Set executor: "human" ONLY for external actions an AI cannot perform (e.g., purchasing/provisioning a VPS, setting DNS, legal/business sign-offs, store developer console uploads, physical iOS Mac setup). Provide a concrete step-by-step humanChecklist array and keep independent "codex" tasks parallelizable so AI work is never blocked unnecessarily!',
-    '- SMART QUOTA ROUTING: For every task, set optimal per-task model & effort fields to conserve 5-hour quota without hurting quality:',
-    '  * codexEffort: "low" for routine UI/CRUD/wiring/tests/config, "medium" for complex feature/sync/security modules. Avoid "high" (it uses ~4x more quota and risks timeouts).',
-    '  * reviewModel: "sonnet" for low/medium routine tasks (~5x cheaper), "opus" ONLY for high-complexity/security/core-architecture tasks.',
-    '  * reviewEffort: "low" for simple tasks, "medium" for standard/complex tasks.',
+    '  * Set executor: "codex" (AI worker) for all code, IaC (Docker/Nginx/CI/backup scripts), tests, security audits, and docs.',
+    '  * Set executor: "human" ONLY for external actions an AI cannot perform (e.g., purchasing/provisioning a VPS, setting DNS, legal/business sign-offs, store developer console uploads, physical iOS Mac setup). Provide a concrete step-by-step humanChecklist array and keep independent AI tasks parallelizable so AI work is never blocked unnecessarily!',
+    ...buildProviderAwareRoutingInstructions(params.providerContext),
     '- Return strictly valid JSON matching the required schema.',
   ]
     .filter(Boolean)
@@ -131,6 +178,7 @@ export function buildPlanningPrompt(params: {
   docsPaths: string[];
   existingTaskKeys: string[];
   additionalInstructions?: string;
+  providerContext?: ProviderRoutingPromptContext;
 }): string {
   return [
     `Generate a structured implementation plan for project "${params.projectName}" (Milestone: "${params.milestone}").`,
@@ -142,12 +190,12 @@ export function buildPlanningPrompt(params: {
     '',
     'Requirements for the task breakdown:',
     '- Break the milestone into atomic, verifiable tasks (~5–10 files each, <5 minutes) with clear dependencies (using taskId references). Split large features so agent context stays compact.',
-    '- Set executor: "codex" for code/IaC/tests/docs, and executor: "human" (with a clear step-by-step humanChecklist) ONLY for real-world external actions (provisioning VPS/DNS, legal/business approvals, app store console submissions). Keep independent codex tasks parallelizable.',
+    '- Set executor: "codex" (AI worker) for code/IaC/tests/docs, and executor: "human" (with a clear step-by-step humanChecklist) ONLY for real-world external actions (provisioning VPS/DNS, legal/business approvals, app store console submissions). Keep independent AI tasks parallelizable.',
     '- Mark independent tasks with non-overlapping file scopes as parallelizable: true.',
     '- Specify allowedFiles when possible so parallel workers do not collide.',
     '- Provide concrete acceptanceCriteria and verificationCommands that match the project stack.',
     '- Set requiresHumanApproval: true ONLY for high-risk tasks (destructive migrations, production deploys, major auth/security architecture changes).',
-    '- SMART QUOTA ROUTING: For every task, set codexEffort ("low"|"medium"|"high"), reviewModel ("sonnet"|"opus"), and reviewEffort ("low"|"medium"|"high"): use "low" + "sonnet" for routine UI/CRUD/tests, "medium" + "sonnet" for standard features, and "high" / "opus" ONLY for complex architecture, sync, concurrency, or security-critical tasks.',
+    ...buildProviderAwareRoutingInstructions(params.providerContext),
     '- Return strictly valid JSON matching the required schema.',
   ]
     .filter(Boolean)

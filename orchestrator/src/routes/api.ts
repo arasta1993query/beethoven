@@ -55,6 +55,7 @@ import {
   dismissProviderDrift,
 } from '../services/providerDriftService.js';
 import { checkAllProviderUpdates } from '../services/providerUpdateService.js';
+import { getAllProvidersModels } from '../services/providerModelService.js';
 import { listTelegramAudit } from '../services/telegramAuditService.js';
 import { telegramBotService } from '../services/telegramBotService.js';
 import type { OrchestratorEngine } from '../workflows/orchestratorEngine.js';
@@ -209,39 +210,8 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
 
   // Expose valid CLI model options for Claude Code and Codex dropdowns
   router.get('/system/models', async (_req, res) => {
-    const claudeModels = [
-      { id: '', label: 'CLI Default (Recommended)' },
-      { id: 'sonnet', label: 'Claude Sonnet (latest alias)' },
-      { id: 'opus', label: 'Claude Opus (latest alias)' },
-      { id: 'haiku', label: 'Claude Haiku (latest alias)' },
-      { id: 'fable', label: 'Claude Fable (latest alias)' },
-    ];
-
-    const codexModels: Array<{ id: string; label: string }> = [
-      { id: '', label: 'CLI Default (Recommended)' },
-    ];
-    try {
-      const cachePath = path.join(process.env.HOME || '', '.codex', 'models_cache.json');
-      const raw = await fs.readFile(cachePath, 'utf8');
-      const parsed = JSON.parse(raw) as {
-        models?: Array<{ slug?: string; id?: string; display_name?: string; visibility?: string }>;
-      };
-      const list = Array.isArray(parsed.models) ? parsed.models : [];
-      for (const m of list) {
-        if (m.visibility && m.visibility !== 'list') continue;
-        const id = m.slug || m.id;
-        if (!id) continue;
-        codexModels.push({ id, label: `${m.display_name || id} (${id})` });
-      }
-    } catch {
-      // Fallback if Codex cache is absent
-      codexModels.push(
-        { id: 'gpt-5.3-codex', label: 'gpt-5.3-codex' },
-        { id: 'o3', label: 'o3' },
-      );
-    }
-
-    res.json({ claude: claudeModels, codex: codexModels });
+    const modelsByProvider = await getAllProvidersModels();
+    res.json(modelsByProvider);
   });
 
   router.post('/system/recover', async (_req, res) => {
@@ -795,6 +765,10 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
       req.body || {},
       'budgetCheckpointUsd',
     );
+    const hasArchitectModel = Object.prototype.hasOwnProperty.call(req.body || {}, 'architectModel');
+    const hasImplementerModel = Object.prototype.hasOwnProperty.call(req.body || {}, 'implementerModel');
+    const hasReviewerModel = Object.prototype.hasOwnProperty.call(req.body || {}, 'reviewerModel');
+    const hasDocsModel = Object.prototype.hasOwnProperty.call(req.body || {}, 'docsModel');
     const budgetLimitVal =
       typeof d.budgetLimitUsd === 'number' && d.budgetLimitUsd > 0 ? d.budgetLimitUsd : null;
     const budgetCheckpointVal =
@@ -827,8 +801,12 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
         docs_provider = COALESCE($24, docs_provider),
         budget_limit_usd = CASE WHEN $25 = 1 THEN $26 ELSE budget_limit_usd END,
         budget_checkpoint_usd = CASE WHEN $27 = 1 THEN $28 ELSE budget_checkpoint_usd END,
+        architect_model = CASE WHEN $29 = 1 THEN $30 ELSE architect_model END,
+        implementer_model = CASE WHEN $31 = 1 THEN $32 ELSE implementer_model END,
+        reviewer_model = CASE WHEN $33 = 1 THEN $34 ELSE reviewer_model END,
+        docs_model = CASE WHEN $35 = 1 THEN $36 ELSE docs_model END,
         updated_at = NOW()
-       WHERE id = $29 RETURNING *`,
+       WHERE id = $37 RETURNING *`,
       [
         d.name ?? null,
         d.description ?? null,
@@ -858,6 +836,14 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
         budgetLimitVal,
         hasBudgetCheckpoint ? 1 : 0,
         budgetCheckpointVal,
+        hasArchitectModel ? 1 : 0,
+        d.architectModel?.trim() || null,
+        hasImplementerModel ? 1 : 0,
+        d.implementerModel?.trim() || null,
+        hasReviewerModel ? 1 : 0,
+        d.reviewerModel?.trim() || null,
+        hasDocsModel ? 1 : 0,
+        d.docsModel?.trim() || null,
         req.params.id,
       ],
     );

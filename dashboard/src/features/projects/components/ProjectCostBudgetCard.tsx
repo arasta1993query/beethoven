@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react';
 import {
   type AgentProviderId,
+  getAvailableModels,
   getProjectCosts,
   getProvidersHealth,
+  type ModelOption,
   type ProjectCostSummary,
 } from '../../system/api/systemApi';
 import { updateProjectSettings } from '../api/projectsApi';
@@ -30,6 +32,7 @@ export function ProjectCostBudgetCard({
 }: ProjectCostBudgetCardProps) {
   const [costs, setCosts] = useState<ProjectCostSummary | null>(null);
   const [providerOptions, setProviderOptions] = useState(PROVIDER_OPTIONS);
+  const [modelsByProvider, setModelsByProvider] = useState<Record<string, ModelOption[]>>({});
   const [architectProvider, setArchitectProvider] = useState<AgentProviderId>(
     project.architect_provider || 'claude',
   );
@@ -41,6 +44,18 @@ export function ProjectCostBudgetCard({
   );
   const [docsProvider, setDocsProvider] = useState<AgentProviderId>(
     project.docs_provider || 'claude',
+  );
+  const [architectModel, setArchitectModel] = useState<string>(
+    project.architect_model ?? project.claude_model ?? '',
+  );
+  const [implementerModel, setImplementerModel] = useState<string>(
+    project.implementer_model ?? project.codex_model ?? '',
+  );
+  const [reviewerModel, setReviewerModel] = useState<string>(
+    project.reviewer_model ?? project.claude_model ?? '',
+  );
+  const [docsModel, setDocsModel] = useState<string>(
+    project.docs_model ?? project.claude_docs_model ?? '',
   );
   const [budgetLimitUsd, setBudgetLimitUsd] = useState<string>(
     project.budget_limit_usd ? String(project.budget_limit_usd) : '',
@@ -54,6 +69,10 @@ export function ProjectCostBudgetCard({
     setImplementerProvider(project.implementer_provider || 'codex');
     setReviewerProvider(project.reviewer_provider || 'claude');
     setDocsProvider(project.docs_provider || 'claude');
+    setArchitectModel(project.architect_model ?? project.claude_model ?? '');
+    setImplementerModel(project.implementer_model ?? project.codex_model ?? '');
+    setReviewerModel(project.reviewer_model ?? project.claude_model ?? '');
+    setDocsModel(project.docs_model ?? project.claude_docs_model ?? '');
     setBudgetLimitUsd(project.budget_limit_usd ? String(project.budget_limit_usd) : '');
     setBudgetCheckpointUsd(
       project.budget_checkpoint_usd ? String(project.budget_checkpoint_usd) : '',
@@ -68,12 +87,19 @@ export function ProjectCostBudgetCard({
         }
       })
       .catch(() => {});
+    getAvailableModels()
+      .then((m) => setModelsByProvider(m || {}))
+      .catch(() => {});
   }, [
     project.id,
     project.architect_provider,
     project.implementer_provider,
     project.reviewer_provider,
     project.docs_provider,
+    project.architect_model,
+    project.implementer_model,
+    project.reviewer_model,
+    project.docs_model,
     project.budget_limit_usd,
     project.budget_checkpoint_usd,
   ]);
@@ -92,58 +118,85 @@ export function ProjectCostBudgetCard({
       </p>
 
       <div className="grid-2" style={{ marginBottom: 12 }}>
-        <div className="field">
-          <label>Architect Provider (Refine &amp; Plan)</label>
-          <select
-            value={architectProvider}
-            onChange={(e) => setArchitectProvider(e.target.value as AgentProviderId)}
-          >
-            {providerOptions.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.label}
-              </option>
-            ))}
-          </select>
-        </div>
-        <div className="field">
-          <label>Implementer Provider (Code &amp; Fix)</label>
-          <select
-            value={implementerProvider}
-            onChange={(e) => setImplementerProvider(e.target.value as AgentProviderId)}
-          >
-            {providerOptions.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.label}
-              </option>
-            ))}
-          </select>
-        </div>
-        <div className="field">
-          <label>Reviewer Provider (Code Review)</label>
-          <select
-            value={reviewerProvider}
-            onChange={(e) => setReviewerProvider(e.target.value as AgentProviderId)}
-          >
-            {providerOptions.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.label}
-              </option>
-            ))}
-          </select>
-        </div>
-        <div className="field">
-          <label>Docs Provider (Documentation Updates)</label>
-          <select
-            value={docsProvider}
-            onChange={(e) => setDocsProvider(e.target.value as AgentProviderId)}
-          >
-            {providerOptions.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.label}
-              </option>
-            ))}
-          </select>
-        </div>
+        {(
+          [
+            {
+              title: 'Architect (Refine & Plan)',
+              provider: architectProvider,
+              setProvider: (v: AgentProviderId) => {
+                setArchitectProvider(v);
+                setArchitectModel('');
+              },
+              model: architectModel,
+              setModel: setArchitectModel,
+            },
+            {
+              title: 'Implementer (Code & Fix)',
+              provider: implementerProvider,
+              setProvider: (v: AgentProviderId) => {
+                setImplementerProvider(v);
+                setImplementerModel('');
+              },
+              model: implementerModel,
+              setModel: setImplementerModel,
+            },
+            {
+              title: 'Reviewer (Code Review)',
+              provider: reviewerProvider,
+              setProvider: (v: AgentProviderId) => {
+                setReviewerProvider(v);
+                setReviewerModel('');
+              },
+              model: reviewerModel,
+              setModel: setReviewerModel,
+            },
+            {
+              title: 'Docs Writer (Documentation)',
+              provider: docsProvider,
+              setProvider: (v: AgentProviderId) => {
+                setDocsProvider(v);
+                setDocsModel('');
+              },
+              model: docsModel,
+              setModel: setDocsModel,
+            },
+          ] as const
+        ).map((role) => {
+          const opts = modelsByProvider[role.provider] || [
+            { id: '', label: 'CLI Default (Recommended)' },
+          ];
+          const hasCurrent = !role.model || opts.some((o) => o.id === role.model);
+          return (
+            <div key={role.title} className="field">
+              <label>{role.title}</label>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                <select
+                  value={role.provider}
+                  onChange={(e) => role.setProvider(e.target.value as AgentProviderId)}
+                >
+                  {providerOptions.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={role.model}
+                  onChange={(e) => role.setModel(e.target.value)}
+                >
+                  {opts.map((m) => (
+                    <option key={m.id || '__default'} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                  {!hasCurrent && (
+                    <option value={role.model}>{role.model} (configured)</option>
+                  )}
+                </select>
+              </div>
+            </div>
+          );
+        })}
       </div>
 
       <div className="grid-2" style={{ marginBottom: 12 }}>
@@ -189,6 +242,10 @@ export function ProjectCostBudgetCard({
               implementerProvider,
               reviewerProvider,
               docsProvider,
+              architectModel: architectModel || null,
+              implementerModel: implementerModel || null,
+              reviewerModel: reviewerModel || null,
+              docsModel: docsModel || null,
               budgetLimitUsd: budgetLimitUsd.trim() ? Number(budgetLimitUsd) : null,
               budgetCheckpointUsd: budgetCheckpointUsd.trim() ? Number(budgetCheckpointUsd) : null,
             });

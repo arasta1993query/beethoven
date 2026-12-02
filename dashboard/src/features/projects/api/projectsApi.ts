@@ -37,6 +37,10 @@ export interface UpdateProjectSettingsPayload {
   implementerProvider?: string;
   reviewerProvider?: string;
   docsProvider?: string;
+  architectModel?: string | null;
+  implementerModel?: string | null;
+  reviewerModel?: string | null;
+  docsModel?: string | null;
   budgetLimitUsd?: number | null;
   budgetCheckpointUsd?: number | null;
 }

@@ -8,6 +8,7 @@ export interface ModelOption {
 export interface ModelOptions {
   claude: ModelOption[];
   codex: ModelOption[];
+  [providerId: string]: ModelOption[];
 }
 
 export const DEFAULT_MODEL_OPTIONS: ModelOptions = {

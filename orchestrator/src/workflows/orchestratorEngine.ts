@@ -31,6 +31,7 @@ import {
   checkAllProviderUpdates,
   runProviderCliUpdate,
 } from '../services/providerUpdateService.js';
+import { getModelsForProvider } from '../services/providerModelService.js';
 import { config } from '../config/env.js';
 import { query, withTransaction } from '../db/pool.js';
 import { gitService } from '../git/gitService.js';
@@ -104,6 +105,10 @@ export interface ProjectRow {
   implementer_provider?: string | null;
   reviewer_provider?: string | null;
   docs_provider?: string | null;
+  architect_model?: string | null;
+  implementer_model?: string | null;
+  reviewer_model?: string | null;
+  docs_model?: string | null;
   budget_limit_usd?: number | null;
   budget_checkpoint_usd?: number | null;
   budget_last_checkpoint_usd?: number | null;
@@ -343,6 +348,45 @@ export class OrchestratorEngine {
       return normalizeProviderId(project.docs_provider, 'claude');
     }
     return fallbackSlot;
+  }
+
+  private resolveModelForPhase(
+    project: ProjectRow | null,
+    phase: string,
+    explicitModel?: string | null,
+  ): string | null | undefined {
+    if (explicitModel && explicitModel.trim()) return explicitModel;
+    if (!project) return explicitModel;
+    if (phase === 'refinement' || phase === 'planning') {
+      return project.architect_model || project.claude_model || null;
+    }
+    if (phase === 'implementing' || phase === 'fixing') {
+      return project.implementer_model || project.codex_model || null;
+    }
+    if (phase === 'reviewing') {
+      return project.reviewer_model || project.claude_model || null;
+    }
+    if (phase === 'documentation') {
+      return project.docs_model || project.claude_docs_model || null;
+    }
+    return explicitModel;
+  }
+
+  private async buildPlanningProviderContext(project: ProjectRow) {
+    const implementerProvider = normalizeProviderId(project.implementer_provider, 'codex');
+    const reviewerProvider = normalizeProviderId(project.reviewer_provider, 'claude');
+    const [implModels, revModels] = await Promise.all([
+      getModelsForProvider(implementerProvider).catch(() => []),
+      getModelsForProvider(reviewerProvider).catch(() => []),
+    ]);
+    return {
+      implementerProvider,
+      implementerModel: project.implementer_model || project.codex_model || null,
+      reviewerProvider,
+      reviewerModel: project.reviewer_model || project.claude_model || null,
+      availableImplementerModels: implModels.map((m) => m.id).filter(Boolean),
+      availableReviewerModels: revModels.map((m) => m.id).filter(Boolean),
+    };
   }
 
   async checkAgentsHealth() {
@@ -717,12 +761,14 @@ export class OrchestratorEngine {
     );
     const dbSessionId = sessIns.rows[0].id;
 
+    const providerContext = await this.buildPlanningProviderContext(project);
     const prompt = buildPlanningPrompt({
       projectName: project.name,
       milestone: project.current_milestone,
       docsPaths: project.docs_paths,
       existingTaskKeys: existingTasks.rows.map((r) => r.task_key),
       additionalInstructions,
+      providerContext,
     });
 
     const result = await this.runTrackedAgent({
@@ -799,12 +845,19 @@ export class OrchestratorEngine {
     tasks: TaskDefinition[],
     initialStatus: 'PLANNING' | 'TASK_READY' = 'PLANNING',
   ): Promise<TaskRow[]> {
+    const proj = await this.getProject(projectId);
+    const reviewerProvider = normalizeProviderId(proj?.reviewer_provider, 'claude');
     const inserted: TaskRow[] = [];
     for (const t of tasks) {
       const taskMilestone = t.milestoneKey || milestone;
       const defaultCodexEffort = t.estimatedComplexity === 'high' ? 'medium' : 'low';
       const cappedCodexEffort = t.codexEffort === 'high' ? 'medium' : (t.codexEffort ?? defaultCodexEffort);
-      const defaultReviewModel = t.estimatedComplexity === 'high' ? 'opus' : 'sonnet';
+      const defaultReviewModel =
+        reviewerProvider === 'claude'
+          ? t.estimatedComplexity === 'high'
+            ? 'opus'
+            : 'sonnet'
+          : (proj?.reviewer_model || null);
       const defaultReviewEffort = t.estimatedComplexity === 'low' ? 'low' : 'medium';
       const executor: 'codex' | 'human' = t.executor === 'human' ? 'human' : 'codex';
       const humanChecklist = Array.isArray(t.humanChecklist) ? t.humanChecklist : [];
@@ -828,7 +881,7 @@ export class OrchestratorEngine {
           t.parallelizable,
           t.priority,
           t.estimatedComplexity,
-          null,
+          t.codexModel ?? null,
           cappedCodexEffort,
           t.reviewModel ?? defaultReviewModel,
           t.reviewEffort ?? defaultReviewEffort,
@@ -1063,6 +1116,7 @@ export class OrchestratorEngine {
         );
         const dbSessionId = sessIns.rows[0].id;
 
+        const providerContext = await this.buildPlanningProviderContext(project);
         const prompt = buildMultiMilestonePlanningPrompt({
           projectName: project.name,
           targetMilestones: targets.map((m) => ({
@@ -1074,6 +1128,7 @@ export class OrchestratorEngine {
           docsPaths: project.docs_paths,
           existingTaskKeys: existingTasksRes.rows.map((r) => r.task_key),
           maxConcurrentWorkers: project.max_concurrent_workers,
+          providerContext,
         });
 
         const result = await this.runTrackedAgent({
@@ -3161,6 +3216,7 @@ export class OrchestratorEngine {
     });
 
     const providerId = this.resolveProviderForPhase(proj, params.phase, params.agentType);
+    const resolvedModel = this.resolveModelForPhase(proj, params.phase, params.model);
     const adapter = await this.providerRegistry.getAdapterAsync(providerId);
     const brokerToken =
       params.agentType === 'codex' && params.taskId
@@ -3179,7 +3235,7 @@ export class OrchestratorEngine {
         prompt: effectivePrompt,
         sessionId: params.externalSessionId,
         resumeSessionId: params.resumeExternalSessionId,
-        model: params.model,
+        model: resolvedModel,
         effort: resolvedEffort,
         jsonSchema: params.jsonSchema,
         systemPrompt: params.systemPrompt,
