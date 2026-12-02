@@ -62,6 +62,9 @@ export interface ProviderCommandProfile {
   dry_run_passed?: number;
   dry_run_output?: string | null;
   last_verified_at?: string | null;
+  latest_available_version?: string | null;
+  update_available?: number;
+  last_update_check_at?: string | null;
   last_checked_at: string | null;
 }
 
@@ -258,6 +261,31 @@ export function dismissProviderDrift(providerId: string) {
     `/system/providers/${encodeURIComponent(providerId)}/dismiss-drift`,
     { method: 'POST' },
   );
+}
+
+export function checkProviderUpdates() {
+  return apiFetch<{
+    updates: Array<{
+      providerId: string;
+      displayName: string;
+      installedVersion: string | null;
+      latestVersion: string | null;
+      updateAvailable: boolean;
+    }>;
+    providers: ProviderHealthEntry[];
+  }>('/system/providers/check-updates', { method: 'POST' });
+}
+
+export function updateProviderCli(providerId: string) {
+  return apiFetch<{
+    ok: boolean;
+    exitCode: number | null;
+    output: string;
+    durationMs: number;
+    postUpdateDryRun: { passed: boolean; output: string } | null;
+    autoRepaired: boolean;
+    providers: ProviderHealthEntry[];
+  }>(`/system/providers/${encodeURIComponent(providerId)}/update`, { method: 'POST' });
 }
 
 export function getProjectCosts(projectId: string) {

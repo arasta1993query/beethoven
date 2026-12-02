@@ -1,6 +1,6 @@
 # Beethoven
 
-**Local-first, zero-Docker AI Software Development Orchestrator** that pairs the official **Claude Code CLI** (Architect, Planner, Reviewer, Docs, Council Mastermind) with the official **OpenAI Codex CLI** (Implementation & Automated Fixes) to build, test, review, merge, and document real software repositories autonomously.
+**Local-first, zero-Docker, agent-agnostic AI Software Development Orchestrator** that orchestrates official AI coding CLIs (**Claude Code**, **OpenAI Codex**, **Google Gemini CLI**, **Google Antigravity `agy`**, **OpenCode**, and **Custom CLI Providers**) to plan, implement, test, review, merge, and document real software repositories autonomously — alongside structured **Human Action Tasks** and a **Zero-Secret Ops Broker**.
 
 Built on **Node.js 24** (TypeScript + built-in SQLite WAL) and **React**, running natively on **Linux** and **macOS** — even on a spare laptop.
 
@@ -8,24 +8,33 @@ Built on **Node.js 24** (TypeScript + built-in SQLite WAL) and **React**, runnin
 
 ## Why Beethoven?
 
-- **Two Best-in-Class Official CLIs Working Together**: Reuses your existing official **Claude Code** and **OpenAI Codex** subscriptions directly on your machine (no API keys required by default).
+- **Agent-Agnostic & Role-Based Routing**: Assign any installed AI coding CLI independently to each role (**Architect**, **Implementer**, **Reviewer**, **Docs**) globally or per project — mix & match (e.g., Claude + Codex, Codex + Claude, Gemini + Claude) or run single-agent. Supports **Claude Code**, **OpenAI Codex**, **Google Gemini CLI**, **Google Antigravity (`agy`)**, **OpenCode** (75+ providers including OpenRouter, DeepSeek, Ollama), plus **Custom CLI Providers** with **AI Auto-Discover** or a copyable **Discovery Prompt / JSON Import**.
+- **Native CLI Auth, One-Click Install & Self-Healing Command Profiles**:
+  - Beethoven **never stores your AI API keys** — authenticate directly inside each provider's own CLI via one-click **Install CLI** and native OS **Open Login / Logout Terminal** buttons.
+  - All CLI commands & flags are stored in data-driven **Provider Command Profiles** (`provider_command_profiles` in SQLite).
+  - **Daily Provider CLI Update Checker** (external to AI agents, zero token cost) checks upstream registries/changelogs daily, notifies you when a newer CLI release arrives, provides a one-click **Update CLI** button, automatically runs a post-update **Dry-Run** check, and triggers **Self-Healing Profile Repair** if any CLI flags changed.
 - **Zero Docker, Zero External Database**: Single lightweight Node.js service with SQLite WAL (`data/beethoven.db`) and external JSON execution logs (`data/executions/`).
-- **Parallel Execution + Safe Serialized Merges**: Runs multiple Codex workers concurrently in isolated **Git worktrees**, verifies every task with real project tests, sends diffs to read-only Claude for strict code review, and integrates approved branches through a per-project FIFO merge queue.
-- **Self-Healing Autonomy**:
-  - Automatic Codex merge-conflict resolution (1 attempt + verification) before ever escalating to a human.
-  - Automatic post-merge integration test auto-fix (up to 2 attempts on `dev` branch).
-  - Automatic same-session retry on Codex timeouts (resuming right where it left off).
-  - Isolated per-task `TMPDIR` + automatic orphan child-process cleanup (`dartvm`, `flutter_tester`, `gradle`, `dotnet`) on task completion.
-- **Smart Quota & Credit Protection**:
-  - Live watchdogs detect when Claude or Codex reaches **100% of its 5-hour included quota** and stop immediately so paid overage credits are never accidentally consumed.
-  - **Independent Per-Agent Cooldowns**: If Claude hits its limit, Codex keeps implementing tasks and parks completed work in `WAITING REVIEW`; if Codex hits its limit, Claude keeps reviewing and planning. Both auto-resume automatically at the exact reset time.
-  - **Per-Task Smart Model & Effort Routing**: During milestone planning, Claude assigns optimal per-task effort (`low`/`medium`/`high`) and review model (`sonnet` vs `opus`) so routine tasks don't burn expensive quota.
-  - **Token & Context Efficiency**: Atomic task sizing (~5–10 files), compact/quiet test flags, and smart fresh-session fix resets when a task's prior Codex thread exceeds 3M tokens.
+- **Parallel Execution, Auto-Detected Verification & Safe Serialized Merges**:
+  - Auto-detects verification commands across monorepo stacks (`.NET`, `Flutter/Dart`, `Node/Vue/Nuxt`, `Python`, `Go`, `Rust`, `Makefile`) and streams live terminal output + exact verification summaries into **Live Activity**.
+  - Runs multiple implementation workers concurrently in isolated **Git worktrees**, verifies every task with real tests, sends diffs to read-only review, and integrates approved branches through a per-project FIFO merge queue.
+- **Hybrid AI + Human Action Tasks & Step-by-Step AI Guide**:
+  - Milestones that mix code with real-world human actions (VPS/DNS provisioning, store uploads, legal sign-offs) automatically split into parallel AI tasks (`executor: 'codex'`) and **Human Action Tasks** (`executor: 'human'`) with checklists in Dashboard & Telegram (`/my_tasks`).
+  - Each pending Human Action Task includes an isolated **Step-by-Step AI Guide** that walks you through the task one step at a time, answers questions per step, and generates a completion summary that automatically unblocks downstream AI tasks.
+- **Dynamic Project Settings, Encrypted Vault & Zero-Secret Ops Broker (`beethoven-ops`)**:
+  - Claude discovers a tailored **Dynamic Project Settings** schema per project (servers, domains, external services, release configs).
+  - Secrets & SSH private keys are encrypted with **`AES-256-GCM`** (host-only `~/.beethoven/master.key`, `0600`) and **never exposed to AI agents**.
+  - Includes a built-in **`ed25519` SSH Keypair Generator** (with one-click public key & `authorized_keys` copy + **Test SSH Connection**).
+  - Agents execute remote operations strictly via the local **`beethoven-ops`** CLI using short-lived, task-scoped tokens, with a hard-deny command policy engine, production Human Approval Gates, automatic secret redaction on stdout/stderr, and a full `broker_audit_log`.
+- **Smart Quota, Cost & Budget Protection**:
+  - Real-time **Cost & Token Breakdown** per project, milestone, provider, and task.
+  - Configurable **Hard Budget Limit (`$ USD`)** (auto-pauses project at cap) and **Spend Checkpoint Pause (`$ USD`)** (pauses and asks approval on Telegram & Dashboard before spending the next interval).
+  - Live quota watchdogs + independent per-agent cooldowns + a global **Auto-Resume on Quota Reset** toggle (turn OFF to require manual Resume after quota limits).
+  - **Global Agent Communication Language**: Choose your preferred language (Persian, English, Arabic, Turkish, German, etc.) in Global Settings for human-facing summaries, reviews, council minutes, and AI Guide while keeping code and agent-to-agent prompts in technical English.
 - **Refinement Studio & Multi-Agent Council (No-Code Safe Mode)**:
-  - **Solo Refinement**: Safe 1-on-1 Q&A and documentation updates with Claude (never writes feature code).
+  - **Solo Refinement**: Safe 1-on-1 Q&A and documentation updates (never writes feature code).
   - **Multi-Agent Council**: Spin up a structured 3-phase council (**Mastermind**, **Product & UX**, **CTO / Architect**, **QA / Security Critic**, plus optional **UI / Design** and **Domain / Business Researcher**). Agents research your repo and optional reference URLs in parallel (read-only), debate conflicts in 1 focused round, produce executive **Meeting Minutes**, and—only after your approval—generate `docs/` and sync Milestones.
-- **Modern Feature-Based Dashboard & Analytics**: Clean dark UI with per-project & per-tab URL routing (`/projects/:id/:tab`, `/telegram`, `/projects/new`), browser Back/Forward support, live streaming activity drawer, and deduplicated **Analytics & Cost** charts separating new input, cached input, and output tokens.
-- **Native Telegram Bot with Multi-User RBAC & Governance**: Control Beethoven remotely over **Long Polling** (no static IP, domain, or open ports required) with pairing invite links, per-project roles (`Read-Only`, `Write`, `Project Admin`, `System Admin`), 2-step approval workflows, and a permanent Audit Log.
+- **Modern Feature-Based Dashboard & Analytics**: Clean dark UI with per-project & per-tab URL routing (`/projects/:id/:tab`, `/telegram`, `/system-settings`, `/projects/new`), browser Back/Forward support, live streaming activity drawer, and deduplicated **Analytics & Cost** charts.
+- **Native Telegram Bot with Multi-User RBAC & Governance**: Control Beethoven remotely over **Long Polling** (no static IP, domain, or open ports required) with pairing invite links, per-project roles (`Read-Only`, `Write`, `Project Admin`, `System Admin`), `/my_tasks` for Human Actions, teammate delegation (even to Read-Only specialists) with sticky follow-up routing, 2-step approval workflows, and a permanent Audit Log.
 
 ---
 

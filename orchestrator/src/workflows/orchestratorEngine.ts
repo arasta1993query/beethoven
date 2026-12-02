@@ -18,12 +18,19 @@ import {
 import {
   buildProviderDiscoveryPrompt,
   discoverProviderProfileWithAdapter,
+  getProviderProfile,
 } from '../services/providerProfileService.js';
 import {
   detectCliFlagDriftError,
+  dismissProviderDrift,
   markProviderDrift,
   repairProviderProfileWithAdapter,
+  runProfileDryRun,
 } from '../services/providerDriftService.js';
+import {
+  checkAllProviderUpdates,
+  runProviderCliUpdate,
+} from '../services/providerUpdateService.js';
 import { config } from '../config/env.js';
 import { query, withTransaction } from '../db/pool.js';
 import { gitService } from '../git/gitService.js';
@@ -197,6 +204,7 @@ export class OrchestratorEngine {
   private readonly claudeSemaphore: AsyncSemaphore;
   private readonly instanceId: string;
   private pollTimer: NodeJS.Timeout | null = null;
+  private dailyUpdateTimer: NodeJS.Timeout | null = null;
   private ticking = false;
   private lastRecoveryAt = 0;
   private readonly runningTasks = new Set<string>();
@@ -272,6 +280,50 @@ export class OrchestratorEngine {
     };
   }
 
+  async updateProviderAndVerify(providerId: string) {
+    const updateRes = await runProviderCliUpdate(providerId);
+    await this.checkAllProvidersHealth();
+
+    let postUpdateDryRun: { passed: boolean; output: string } | null = null;
+    let autoRepaired = false;
+
+    if (updateRes.ok) {
+      await query(
+        `UPDATE provider_command_profiles
+         SET update_available = 0, updated_at = NOW()
+         WHERE provider_id = $1`,
+        [providerId],
+      ).catch(() => {});
+
+      const profile = await getProviderProfile(providerId);
+      if (profile) {
+        postUpdateDryRun = await runProfileDryRun(profile as unknown as Record<string, unknown>);
+        if (postUpdateDryRun.passed) {
+          await dismissProviderDrift(providerId);
+        } else {
+          await markProviderDrift(
+            providerId,
+            `Post-update command verification failed after CLI upgrade. Auto-repair triggered.`,
+          );
+          try {
+            await this.repairProviderProfile(providerId);
+            autoRepaired = true;
+          } catch (err) {
+            logger.warn({ err, providerId }, 'Post-update auto-repair could not run');
+          }
+        }
+      }
+    }
+
+    const providers = await this.checkAllProvidersHealth();
+    return {
+      ...updateRes,
+      postUpdateDryRun,
+      autoRepaired,
+      providers,
+    };
+  }
+
   private resolveProviderForPhase(
     project: ProjectRow | null,
     phase: string,
@@ -308,6 +360,23 @@ export class OrchestratorEngine {
       this.tick().catch((err) => logger.error({ err }, 'Scheduler tick failed'));
     }, config.schedulerPollIntervalMs);
     this.pollTimer.unref();
+
+    // Daily external check for newer Provider CLI releases (outside any AI agent)
+    if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
+      const runDailyCheck = async () => {
+        try {
+          await this.checkAllProvidersHealth();
+          await checkAllProviderUpdates({ notifyOnNewUpdate: true });
+        } catch (err) {
+          logger.warn({ err }, 'Daily provider update check failed');
+        }
+      };
+      const startupTimer = setTimeout(() => void runDailyCheck(), 60_000);
+      startupTimer.unref();
+      this.dailyUpdateTimer = setInterval(() => void runDailyCheck(), 24 * 60 * 60 * 1000);
+      this.dailyUpdateTimer.unref();
+    }
+
     logger.info({ instanceId: this.instanceId }, 'Orchestrator scheduler started');
   }
 
@@ -315,6 +384,10 @@ export class OrchestratorEngine {
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
+    }
+    if (this.dailyUpdateTimer) {
+      clearInterval(this.dailyUpdateTimer);
+      this.dailyUpdateTimer = null;
     }
   }
 

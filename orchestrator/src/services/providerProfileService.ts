@@ -35,6 +35,9 @@ export interface ProviderCommandProfileRow {
   dry_run_passed?: number;
   dry_run_output?: string | null;
   last_verified_at?: string | null;
+  latest_available_version?: string | null;
+  update_available?: number;
+  last_update_check_at?: string | null;
   last_checked_at: string | null;
   created_at: string;
   updated_at: string;
@@ -51,6 +54,9 @@ type BuiltinSeed = Omit<
   | 'dry_run_passed'
   | 'dry_run_output'
   | 'last_verified_at'
+  | 'latest_available_version'
+  | 'update_available'
+  | 'last_update_check_at'
   | 'last_checked_at'
   | 'created_at'
   | 'updated_at'

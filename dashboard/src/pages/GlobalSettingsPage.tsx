@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   type AgentProviderId,
   applyProviderRepair,
+  checkProviderUpdates,
   deleteCustomProvider,
   discoverProviderProfile,
   dismissProviderDrift,
@@ -15,6 +16,7 @@ import {
   type ProviderHealthEntry,
   repairProviderProfile,
   saveCustomProvider,
+  updateProviderCli,
   updateSystemSettings,
 } from '../features/system/api/systemApi';
 import { ProviderProfileEditor } from '../features/system/components/ProviderProfileEditor';
@@ -51,6 +53,8 @@ export function GlobalSettingsPage({
   const [installLogs, setInstallLogs] = useState<Record<string, { ok: boolean; output: string }>>({});
   const [openingLoginId, setOpeningLoginId] = useState<AgentProviderId | null>(null);
   const [repairingId, setRepairingId] = useState<string | null>(null);
+  const [updatingId, setUpdatingId] = useState<string | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [expandedProfileId, setExpandedProfileId] = useState<string | null>(null);
   const [showCustomForm, setShowCustomForm] = useState(false);
   const [customMode, setCustomMode] = useState<'discover' | 'import' | 'manual'>('discover');
@@ -168,6 +172,70 @@ export function GlobalSettingsPage({
       setBannerError(err instanceof Error ? err.message : String(err));
     } finally {
       setOpeningLoginId(null);
+    }
+  }
+
+  async function handleCheckUpdates() {
+    setCheckingUpdates(true);
+    setBannerError('');
+    setBannerSuccess('');
+    try {
+      const res = await checkProviderUpdates();
+      setProviders(res.providers || []);
+      const avail = (res.updates || []).filter((u) => u.updateAvailable);
+      setBannerSuccess(
+        avail.length > 0
+          ? `Found ${avail.length} CLI update(s): ${avail.map((u) => `${u.displayName} (${u.installedVersion} → ${u.latestVersion})`).join(', ')}`
+          : 'All installed AI CLI providers are up to date!',
+      );
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCheckingUpdates(false);
+    }
+  }
+
+  async function handleUpdateCli(providerId: string) {
+    setUpdatingId(providerId);
+    setBannerError('');
+    setBannerSuccess('');
+    try {
+      const res = await updateProviderCli(providerId);
+      const combinedOutput = [
+        res.output,
+        res.postUpdateDryRun
+          ? `\n=== Post-Update Command Verification (${res.postUpdateDryRun.passed ? 'PASSED' : 'FAILED'}) ===\n${res.postUpdateDryRun.output}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      setInstallLogs((prev) => ({
+        ...prev,
+        [providerId]: {
+          ok: res.ok && (res.postUpdateDryRun ? res.postUpdateDryRun.passed : true),
+          output: combinedOutput,
+        },
+      }));
+      if (res.providers) setProviders(res.providers);
+      if (res.ok) {
+        if (res.postUpdateDryRun?.passed) {
+          setBannerSuccess(`Updated "${providerId}" CLI and verified all commands passed Dry-Run!`);
+        } else if (res.autoRepaired) {
+          setBannerSuccess(
+            `Updated "${providerId}" CLI. Command drift was detected — review & click Apply Repaired Profile below.`,
+          );
+        } else {
+          setBannerError(
+            `Updated "${providerId}" CLI, but post-update command check detected a change. Click Repair / Verify.`,
+          );
+        }
+      } else {
+        setBannerError(`Update failed for "${providerId}". See output below.`);
+      }
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUpdatingId(null);
     }
   }
 
@@ -508,13 +576,26 @@ export function GlobalSettingsPage({
               CLI using either your subscription account or API key.
             </div>
           </div>
-          <div className="row" style={{ gap: 8 }}>
+          <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
             <button
               type="button"
               className="primary"
               onClick={() => setShowCustomForm((v) => !v)}
             >
               {showCustomForm ? 'Cancel' : '+ Add Custom CLI Provider'}
+            </button>
+            <button
+              type="button"
+              disabled={checkingUpdates}
+              onClick={() => void handleCheckUpdates()}
+            >
+              {checkingUpdates ? (
+                <>
+                  <span className="spinner" /> Checking Updates...
+                </>
+              ) : (
+                '🔍 Check Updates'
+              )}
             </button>
             <button type="button" onClick={() => void load()}>
               🔄 Refresh Status
@@ -743,6 +824,11 @@ export function GlobalSettingsPage({
                         ⚠️ CLI Drift Detected
                       </span>
                     )}
+                    {p.profile?.update_available === 1 && p.profile?.latest_available_version && (
+                      <span className="badge info" style={{ marginLeft: 6 }}>
+                        ⬆ Update Available (v{p.profile.latest_available_version})
+                      </span>
+                    )}
                     <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
                       {p.status.details || p.apiKeyHint}
                     </div>
@@ -789,6 +875,25 @@ export function GlobalSettingsPage({
                         onClick={() => void handleOpenLogout(p.id)}
                       >
                         {isOpeningLogin ? 'Opening...' : '🚪 Logout / Switch Account'}
+                      </button>
+                    )}
+                    {p.status.available && (p.installCommand || p.id === 'antigravity') && (
+                      <button
+                        type="button"
+                        className={p.profile?.update_available === 1 ? 'success' : ''}
+                        disabled={updatingId !== null || installingId !== null}
+                        style={{ padding: '4px 10px', fontSize: 12 }}
+                        onClick={() => void handleUpdateCli(p.id)}
+                      >
+                        {updatingId === p.id ? (
+                          <>
+                            <span className="spinner" /> Updating &amp; Verifying...
+                          </>
+                        ) : p.profile?.update_available === 1 ? (
+                          `⬆ Update to v${p.profile.latest_available_version}`
+                        ) : (
+                          '⬆ Update CLI'
+                        )}
                       </button>
                     )}
                     {p.status.available && (
