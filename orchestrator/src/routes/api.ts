@@ -1266,7 +1266,7 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
       return;
     }
     const result = await engine.updateProviderAndVerify(providerId);
-    res.status(result.ok ? 200 : 500).json(result);
+    res.json(result);
   });
 
   router.get('/system/providers/discovery-prompt', (req, res) => {
@@ -1409,7 +1409,7 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
     }
     const result = await installProviderCli(providerId);
     const providers = await engine.checkAllProvidersHealth();
-    res.status(result.ok ? 200 : 500).json({ ...result, providers });
+    res.json({ ...result, providers });
   });
 
   router.post('/system/providers/:id/login-terminal', async (req, res) => {

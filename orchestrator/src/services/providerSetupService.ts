@@ -74,10 +74,15 @@ export async function installProviderCli(providerId: string): Promise<{
     };
   }
 
+  let effectiveCmd = installCommand;
+  if (/\bnpm\s+(?:i|install)\s+(?:-g|--global)\b/i.test(effectiveCmd)) {
+    effectiveCmd = `if [ -w "$(npm prefix -g 2>/dev/null || echo /nonexistent)" ]; then ${effectiveCmd}; else ${effectiveCmd.replace(/\bnpm\s+(?:i|install)\s+(?:-g|--global)\b/i, 'npm install -g --prefix "$HOME/.local"')}; fi`;
+  }
+
   const startedAt = Date.now();
   return new Promise((resolve) => {
     let output = `$ ${installCommand}\n`;
-    const child = spawn('bash', ['-lc', installCommand!], {
+    const child = spawn('bash', ['-lc', effectiveCmd], {
       env: { ...process.env, CI: 'true' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });

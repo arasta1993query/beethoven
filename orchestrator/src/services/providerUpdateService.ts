@@ -174,10 +174,20 @@ export async function runProviderCliUpdate(providerId: string): Promise<{
     };
   }
 
-  const updateCommand =
-    providerId === 'antigravity'
-      ? 'agy update'
-      : profile.install_cmd?.trim() || null;
+  let updateCommand: string | null = null;
+  if (providerId === 'claude') {
+    updateCommand = 'claude update';
+  } else if (providerId === 'antigravity') {
+    updateCommand = 'agy update';
+  } else {
+    updateCommand = profile.install_cmd?.trim() || null;
+  }
+
+  // If using `npm install -g` and global npm prefix is not writable (e.g. /usr/local),
+  // install into ~/.local so non-root users never hit EACCES.
+  if (updateCommand && /\bnpm\s+(?:i|install)\s+(?:-g|--global)\b/i.test(updateCommand)) {
+    updateCommand = `if [ -w "$(npm prefix -g 2>/dev/null || echo /nonexistent)" ]; then ${updateCommand}; else ${updateCommand.replace(/\bnpm\s+(?:i|install)\s+(?:-g|--global)\b/i, 'npm install -g --prefix "$HOME/.local"')}; fi`;
+  }
 
   if (!updateCommand) {
     return {
