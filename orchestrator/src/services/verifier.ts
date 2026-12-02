@@ -32,14 +32,28 @@ export async function runVerificationCommands(params: {
   taskKey?: string;
 }): Promise<VerificationSummary> {
   const timeoutMs = params.timeoutMs ?? config.verificationTimeoutMs;
-  const results: CommandVerificationResult[] = [];
+  const trimmedCommands = params.commands.map((c) => c.trim()).filter(Boolean);
+  const results: CommandVerificationResult[] = new Array(trimmedCommands.length);
   const runTag = Date.now().toString(36);
 
-  let cmdIndex = 0;
-  for (const rawCommand of params.commands) {
-    const command = rawCommand.trim();
-    if (!command) continue;
-    cmdIndex += 1;
+  // Group commands by their primary target subdirectory so independent stacks
+  // (e.g. backend/, mobile/, panel/, web/) run IN PARALLEL across CPU cores,
+  // while commands targeting the same directory run sequentially to avoid lock contention.
+  const groupsByDir = new Map<string, Array<{ index: number; command: string }>>();
+  for (let i = 0; i < trimmedCommands.length; i++) {
+    const command = trimmedCommands[i];
+    const policy = validateVerificationCommand(command, params.allowedPrefixes);
+    const dirKey =
+      policy.valid && policy.parsed && policy.parsed.steps.length > 0
+        ? policy.parsed.steps[0].subdir || '.'
+        : `__invalid_${i}`;
+    const bucket = groupsByDir.get(dirKey) || [];
+    bucket.push({ index: i, command });
+    groupsByDir.set(dirKey, bucket);
+  }
+
+  const runSingleCommand = async (index: number, command: string): Promise<void> => {
+    const cmdIndex = index + 1;
     const itemKey = `verify:${params.taskId || 'proj'}:${runTag}:${cmdIndex}`;
 
     const emitCmd = (
@@ -62,7 +76,7 @@ export async function runVerificationCommands(params: {
 
     const policy = validateVerificationCommand(command, params.allowedPrefixes);
     if (!policy.valid || !policy.parsed) {
-      results.push({
+      results[index] = {
         command,
         passed: false,
         exitCode: null,
@@ -71,9 +85,9 @@ export async function runVerificationCommands(params: {
         durationMs: 0,
         policyRejected: true,
         error: policy.reason,
-      });
+      };
       emitCmd('error', { exitCode: null, durationMs: 0, error: policy.reason });
-      continue;
+      return;
     }
 
     emitCmd('running', { output: '' });
@@ -127,7 +141,7 @@ export async function runVerificationCommands(params: {
       error: errorMsg,
     });
 
-    results.push({
+    results[index] = {
       command,
       passed,
       exitCode: lastExitCode,
@@ -135,8 +149,16 @@ export async function runVerificationCommands(params: {
       stderr: combinedStderr.slice(-64_000),
       durationMs: totalDurationMs,
       error: errorMsg,
-    });
-  }
+    };
+  };
+
+  await Promise.all(
+    Array.from(groupsByDir.values()).map(async (group) => {
+      for (const entry of group) {
+        await runSingleCommand(entry.index, entry.command);
+      }
+    }),
+  );
 
   const allPassed = results.every((r) => r.passed);
   if (results.length > 0) {

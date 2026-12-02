@@ -363,11 +363,16 @@ export function LiveActivityPanel({
 
   const filtered = filter === 'all' ? items : items.filter((i) => i.agent === filter);
   const activeExecIds = new Set(activeProcesses.map((p) => p.executionId));
-  // Only treat an item as actively running if its execution is still alive (or if activeProcesses is non-empty and item has no executionId)
+  // Treat verification commands (`verify:...`) as actively running while status === 'running'
+  // even when no LLM agent process is alive, so they stay pinned at the bottom with a loading tag
+  // and jump up into completed history once finished.
+  const isVerificationRunning = (i: ActivityItem) =>
+    i.status === 'running' && Boolean(i.itemKey?.startsWith('verify:'));
   const isEffectivelyRunning = (i: ActivityItem) =>
-    i.status === 'running' &&
-    activeProcesses.length > 0 &&
-    (!i.executionId || activeExecIds.has(i.executionId));
+    isVerificationRunning(i) ||
+    (i.status === 'running' &&
+      activeProcesses.length > 0 &&
+      (!i.executionId || activeExecIds.has(i.executionId)));
 
   // Keep completed/settled items above, and pin active loading (running) items at the very bottom
   const completedItems = filtered.filter((i) => !isEffectivelyRunning(i));
@@ -523,7 +528,13 @@ export function LiveActivityPanel({
                   <strong>{item.title}</strong>
                 </div>
                 <span className="muted" style={{ fontSize: 11, flexShrink: 0, marginLeft: 8 }}>
-                  {itemRunning ? 'running...' : new Date(item.timestamp).toLocaleTimeString()}
+                  {itemRunning ? (
+                    <span className="badge purple" style={{ fontSize: 10 }}>
+                      {isVerificationRunning(item) ? '⏳ verifying...' : '⏳ running...'}
+                    </span>
+                  ) : (
+                    new Date(item.timestamp).toLocaleTimeString()
+                  )}
                 </span>
               </div>
               {item.detail && (

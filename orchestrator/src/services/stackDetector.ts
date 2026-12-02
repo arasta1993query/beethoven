@@ -67,7 +67,7 @@ async function detectInDir(
   );
   if (hasDotnet) {
     stacks.push(relPrefix ? `.NET (${relPrefix})` : '.NET');
-    commands.push(wrap('dotnet test --verbosity minimal'));
+    commands.push(wrap('dotnet test --verbosity minimal -- RunConfiguration.MaxCpuCount=0'));
   }
 
   // 2. Flutter / Dart (pubspec.yaml)
@@ -75,7 +75,7 @@ async function detectInDir(
     const pubspec = await readTextSafe(path.join(dir, 'pubspec.yaml'));
     if (/\bflutter\s*:/m.test(pubspec)) {
       stacks.push(relPrefix ? `Flutter (${relPrefix})` : 'Flutter');
-      commands.push(wrap('flutter analyze && flutter test --reporter compact'));
+      commands.push(wrap('flutter analyze && flutter test --reporter compact --concurrency=4'));
     } else {
       stacks.push(relPrefix ? `Dart (${relPrefix})` : 'Dart');
       commands.push(wrap('dart analyze && dart test'));
