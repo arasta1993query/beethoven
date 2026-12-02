@@ -94,21 +94,53 @@ async function detectInDir(
           ? 'yarn'
           : 'npm';
 
+      const hasCheck = typeof scripts.check === 'string' && scripts.check.trim().length > 0;
+      const checkRunsTests = hasCheck && /\b(test|vitest|jest|playwright)\b/i.test(scripts.check);
       const hasRealTest =
         typeof scripts.test === 'string' &&
         scripts.test.trim().length > 0 &&
         !/no test specified/i.test(scripts.test);
-      const hasTypecheck = typeof scripts.typecheck === 'string' && scripts.typecheck.trim().length > 0;
+      const hasUnitTest =
+        typeof scripts['test:unit'] === 'string' && scripts['test:unit'].trim().length > 0;
+      const typecheckScript =
+        typeof scripts.typecheck === 'string' && scripts.typecheck.trim().length > 0
+          ? 'typecheck'
+          : typeof scripts['type-check'] === 'string' && scripts['type-check'].trim().length > 0
+            ? 'type-check'
+            : null;
       const hasBuild = typeof scripts.build === 'string' && scripts.build.trim().length > 0;
+      const runScript = (name: string) =>
+        runner === 'npm' ? (name === 'test' ? 'npm test' : `npm run ${name}`) : `${runner} ${name}`;
 
       const nodeSteps: string[] = [];
-      if (hasTypecheck) {
-        nodeSteps.push(runner === 'npm' ? 'npm run typecheck' : `${runner} typecheck`);
-      }
-      if (hasRealTest) {
-        nodeSteps.push(runner === 'npm' ? 'npm test' : `${runner} test`);
-      } else if (hasBuild) {
-        nodeSteps.push(runner === 'npm' ? 'npm run build' : `${runner} build`);
+      if (hasCheck) {
+        nodeSteps.push(runScript('check'));
+        if (!checkRunsTests) {
+          if (hasRealTest) {
+            nodeSteps.push(runScript('test'));
+          } else if (hasUnitTest) {
+            const unitCmd = scripts['test:unit'];
+            const needsRunFlag = /\bvitest\b/i.test(unitCmd) && !/\brun\b/i.test(unitCmd);
+            nodeSteps.push(
+              needsRunFlag ? `${runScript('test:unit')} --run` : runScript('test:unit'),
+            );
+          }
+        }
+      } else {
+        if (typecheckScript) {
+          nodeSteps.push(runScript(typecheckScript));
+        }
+        if (hasRealTest) {
+          nodeSteps.push(runScript('test'));
+        } else if (hasUnitTest) {
+          const unitCmd = scripts['test:unit'];
+          const needsRunFlag = /\bvitest\b/i.test(unitCmd) && !/\brun\b/i.test(unitCmd);
+          nodeSteps.push(
+            needsRunFlag ? `${runScript('test:unit')} --run` : runScript('test:unit'),
+          );
+        } else if (hasBuild) {
+          nodeSteps.push(runScript('build'));
+        }
       }
 
       if (nodeSteps.length > 0) {
