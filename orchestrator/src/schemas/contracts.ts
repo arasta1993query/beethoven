@@ -232,6 +232,7 @@ export const CreateProjectSchema = z.object({
   gitPolicy: GitPolicySchema.optional(),
   docsPaths: z.array(z.string()).optional(),
   autoApproveTaskGates: z.boolean().optional().default(true),
+  responseLanguage: z.string().min(2).max(40).optional().default('auto'),
   initializeGitIfMissing: z.boolean().optional().default(false),
 });
 

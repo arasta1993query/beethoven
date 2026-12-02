@@ -1,6 +1,29 @@
 import type { CoveredTestsSummary } from './testCoverageExtractor.js';
 import type { VerificationSummary } from './verifier.js';
 
+const LANGUAGE_LABELS: Record<string, string> = {
+  fa: 'Persian (فارسی)',
+  en: 'English',
+  ar: 'Arabic (العربية)',
+  tr: 'Turkish (Türkçe)',
+  de: 'German (Deutsch)',
+  fr: 'French (Français)',
+  es: 'Spanish (Español)',
+  ru: 'Russian (Русский)',
+  zh: 'Chinese (中文)',
+  ja: 'Japanese (日本語)',
+};
+
+export function buildLanguageDirective(responseLanguage?: string | null): string {
+  const code = (responseLanguage || '').trim().toLowerCase();
+  if (!code || code === 'auto') return '';
+  const label = LANGUAGE_LABELS[code] || responseLanguage!.trim();
+  if (code === 'en') {
+    return 'COMMUNICATION LANGUAGE: Write all human-facing explanations, summaries, review feedback, meeting minutes, and questions in English.';
+  }
+  return `COMMUNICATION LANGUAGE: Always communicate with the user and write all human-facing explanations, summaries, review feedback, meeting minutes, and questions in ${label}. Keep source code, file paths, symbol names, CLI commands, git commits, and JSON keys in technical English.`;
+}
+
 export const CLAUDE_ARCHITECT_SYSTEM_PROMPT = `You are the Architect and Technical Lead in the Beethoven autonomous software development orchestrator.
 Your responsibilities:
 - Requirements analysis, architecture design, documentation, task planning, code review, and documentation updates.

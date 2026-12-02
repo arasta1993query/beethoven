@@ -33,6 +33,7 @@ import {
   buildClaudeReviewPrompt,
   buildCodexFixPrompt,
   buildCodexImplementationPrompt,
+  buildLanguageDirective,
   buildMultiMilestonePlanningPrompt,
   buildPlanningPrompt,
   buildRefinementPrompt,
@@ -76,6 +77,7 @@ export interface ProjectRow {
   codex_cooldown_until?: string | null;
   pause_reason?: string | null;
   auto_approve_task_gates?: number | boolean | null;
+  response_language?: string | null;
   max_concurrent_workers: number;
   max_review_attempts: number;
   verification_commands: string[];
@@ -2807,20 +2809,22 @@ export class OrchestratorEngine {
     allowedTools?: string[];
     tmpDir?: string;
   }): Promise<{ executionId: string; result: AgentExecutionResult }> {
-    // Automatically resolve project effort level if caller didn't pass one explicitly
+    // Automatically resolve project effort level & communication language directive
+    const proj = await this.getProject(params.projectId);
     let resolvedEffort = params.effort ?? null;
-    if (!resolvedEffort) {
-      const proj = await this.getProject(params.projectId);
-      if (proj) {
-        if (params.agentType === 'codex') {
-          resolvedEffort = proj.codex_effort || 'medium';
-        } else if (params.phase === 'documentation') {
-          resolvedEffort = proj.claude_docs_effort || 'low';
-        } else {
-          resolvedEffort = proj.claude_effort || 'medium';
-        }
+    if (!resolvedEffort && proj) {
+      if (params.agentType === 'codex') {
+        resolvedEffort = proj.codex_effort || 'medium';
+      } else if (params.phase === 'documentation') {
+        resolvedEffort = proj.claude_docs_effort || 'low';
+      } else {
+        resolvedEffort = proj.claude_effort || 'medium';
       }
     }
+    const langDirective = buildLanguageDirective(proj?.response_language);
+    const effectivePrompt = langDirective
+      ? `${params.prompt}\n\n${langDirective}`
+      : params.prompt;
 
     const ins = await query<{ id: string }>(
       `INSERT INTO agent_executions (project_id, task_id, session_id, agent_type, phase, prompt, model_used, effort_level, status)
@@ -2850,7 +2854,7 @@ export class OrchestratorEngine {
     const executeRun = () =>
       adapter.run({
         workingDir: params.workingDir,
-        prompt: params.prompt,
+        prompt: effectivePrompt,
         sessionId: params.externalSessionId,
         resumeSessionId: params.resumeExternalSessionId,
         model: params.model,

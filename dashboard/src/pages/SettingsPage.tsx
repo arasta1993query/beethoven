@@ -35,6 +35,7 @@ export function SettingsPage({
     autoCommit: true,
     autoPush: true,
     autoApproveTaskGates: true,
+    responseLanguage: 'auto',
   });
 
   useEffect(() => {
@@ -55,6 +56,7 @@ export function SettingsPage({
       autoPush: project.git_policy?.autoPush ?? true,
       autoApproveTaskGates:
         project.auto_approve_task_gates !== 0 && project.auto_approve_task_gates !== false,
+      responseLanguage: project.response_language || 'auto',
     });
   }, [project?.id, project?.updated_at]);
 
@@ -172,6 +174,25 @@ export function SettingsPage({
           </select>
         </div>
         <div className="field">
+          <label>Agent Communication Language</label>
+          <select
+            value={editProj.responseLanguage}
+            onChange={(e) => setEditProj({ ...editProj, responseLanguage: e.target.value })}
+          >
+            <option value="auto">Auto (Match Prompt Language)</option>
+            <option value="fa">Persian (فارسی)</option>
+            <option value="en">English</option>
+            <option value="ar">Arabic (العربية)</option>
+            <option value="tr">Turkish (Türkçe)</option>
+            <option value="de">German (Deutsch)</option>
+            <option value="fr">French (Français)</option>
+            <option value="es">Spanish (Español)</option>
+            <option value="ru">Russian (Русский)</option>
+            <option value="zh">Chinese (中文)</option>
+            <option value="ja">Japanese (日本語)</option>
+          </select>
+        </div>
+        <div className="field">
           <label>Verification Commands (one per line)</label>
           <textarea
             rows={3}
@@ -266,6 +287,7 @@ export function SettingsPage({
                 autoPush: editProj.autoPush,
               },
               autoApproveTaskGates: editProj.autoApproveTaskGates,
+              responseLanguage: editProj.responseLanguage,
             });
             setBannerSuccess('Project settings saved.');
           })

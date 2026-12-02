@@ -31,6 +31,7 @@ export function NewProjectPage({
     maxReviewAttempts: 5,
     autoCommit: true,
     autoPush: true,
+    responseLanguage: 'auto',
     initializeGitIfMissing: false,
   });
 
@@ -133,6 +134,25 @@ export function NewProjectPage({
             }
           />
         </div>
+        <div className="field">
+          <label>Agent Communication Language</label>
+          <select
+            value={newProj.responseLanguage}
+            onChange={(e) => setNewProj({ ...newProj, responseLanguage: e.target.value })}
+          >
+            <option value="auto">Auto (Match Prompt Language)</option>
+            <option value="fa">Persian (فارسی)</option>
+            <option value="en">English</option>
+            <option value="ar">Arabic (العربية)</option>
+            <option value="tr">Turkish (Türkçe)</option>
+            <option value="de">German (Deutsch)</option>
+            <option value="fr">French (Français)</option>
+            <option value="es">Spanish (Español)</option>
+            <option value="ru">Russian (Русский)</option>
+            <option value="zh">Chinese (中文)</option>
+            <option value="ja">Japanese (日本語)</option>
+          </select>
+        </div>
       </div>
       <div className="row" style={{ marginBottom: 12 }}>
         <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
@@ -187,6 +207,7 @@ export function NewProjectPage({
                 autoPush: newProj.autoPush,
                 allowMainPush: false,
               },
+              responseLanguage: newProj.responseLanguage,
               initializeGitIfMissing: newProj.initializeGitIfMissing,
             });
             onCreated(res.project.id);

@@ -286,12 +286,13 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
         name, slug, description, repo_path, worktree_root, dev_branch, default_branch,
         claude_model, claude_docs_model, codex_model, claude_effort, claude_docs_effort, codex_effort,
         max_concurrent_workers, max_review_attempts,
-        verification_commands, allowed_command_prefixes, git_policy, docs_paths
+        verification_commands, allowed_command_prefixes, git_policy, docs_paths, response_language
       ) VALUES (
         $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,
         COALESCE($17::jsonb, '["npm ","pnpm ","yarn ","node ","npx ","dotnet ","flutter ","dart ","pytest","python3 ","go test","cargo ","make "]'::jsonb),
         COALESCE($18::jsonb, '{"autoCommit":true,"autoPush":true,"featureBranchPrefix":"task/","commitConvention":"conventional","mergeStrategy":"no-ff","allowMainPush":false,"requireHumanApprovalForMerge":false}'::jsonb),
-        COALESCE($19::jsonb, '["docs/","CLAUDE.md","AGENTS.md","README.md"]'::jsonb)
+        COALESCE($19::jsonb, '["docs/","CLAUDE.md","AGENTS.md","README.md"]'::jsonb),
+        COALESCE($20, 'auto')
       ) RETURNING *`,
       [
         input.name,
@@ -313,6 +314,7 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
         input.allowedCommandPrefixes ? JSON.stringify(input.allowedCommandPrefixes) : null,
         input.gitPolicy ? JSON.stringify(input.gitPolicy) : null,
         input.docsPaths ? JSON.stringify(input.docsPaths) : null,
+        input.responseLanguage ?? 'auto',
       ],
     );
 
@@ -715,8 +717,9 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
         git_policy = COALESCE($17::jsonb, git_policy),
         docs_paths = COALESCE($18::jsonb, docs_paths),
         auto_approve_task_gates = COALESCE($19, auto_approve_task_gates),
+        response_language = COALESCE($20, response_language),
         updated_at = NOW()
-       WHERE id = $20 RETURNING *`,
+       WHERE id = $21 RETURNING *`,
       [
         d.name ?? null,
         d.description ?? null,
@@ -737,6 +740,7 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
         d.gitPolicy ? JSON.stringify(d.gitPolicy) : null,
         d.docsPaths ? JSON.stringify(d.docsPaths) : null,
         typeof d.autoApproveTaskGates === 'boolean' ? (d.autoApproveTaskGates ? 1 : 0) : null,
+        d.responseLanguage ?? null,
         req.params.id,
       ],
     );

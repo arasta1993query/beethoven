@@ -7,6 +7,7 @@ import { saveExecutionLogFile } from './executionLogStore.js';
 import { eventBus, logger } from './logger.js';
 import { extractUsageMetrics } from './metricsExtractor.js';
 import { processRegistry } from './processRegistry.js';
+import { buildLanguageDirective } from './prompts.js';
 
 export interface CouncilRoleDef {
   key: string;
@@ -128,6 +129,7 @@ interface ProjectMeta {
   codex_effort: string | null;
   claude_cooldown_until?: string | null;
   codex_cooldown_until?: string | null;
+  response_language?: string | null;
 }
 
 function parseJsonArray(val: unknown, fallback: string[] = []): string[] {
@@ -462,12 +464,15 @@ class CouncilService {
       });
     };
 
+    const langDirective = buildLanguageDirective(project.response_language);
+    const effectivePrompt = langDirective ? `${prompt}\n\n${langDirective}` : prompt;
+
     let result: AgentExecutionResult;
     if (agentType === 'claude') {
       result = await this.claude.run({
         workingDir: project.repo_path,
-        prompt,
-        systemPrompt: role.systemFocus,
+        prompt: effectivePrompt,
+        systemPrompt: langDirective ? `${role.systemFocus}\n\n${langDirective}` : role.systemFocus,
         model: model || undefined,
         effort,
         readOnly,
@@ -488,7 +493,7 @@ class CouncilService {
     } else {
       result = await this.codex.run({
         workingDir: project.repo_path,
-        prompt: `${role.systemFocus}\n\n${prompt}`,
+        prompt: `${role.systemFocus}\n\n${effectivePrompt}`,
         model: model || undefined,
         effort,
         readOnly,

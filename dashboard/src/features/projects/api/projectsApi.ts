@@ -14,6 +14,7 @@ export interface CreateProjectPayload {
     autoPush: boolean;
     allowMainPush: boolean;
   };
+  responseLanguage?: string;
   initializeGitIfMissing: boolean;
 }
 
@@ -31,6 +32,7 @@ export interface UpdateProjectSettingsPayload {
   verificationCommands: string[];
   gitPolicy: Record<string, unknown>;
   autoApproveTaskGates: boolean;
+  responseLanguage?: string;
 }
 
 export function listProjects() {
