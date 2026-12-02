@@ -19,6 +19,11 @@ import {
   buildProviderDiscoveryPrompt,
   discoverProviderProfileWithAdapter,
 } from '../services/providerProfileService.js';
+import {
+  detectCliFlagDriftError,
+  markProviderDrift,
+  repairProviderProfileWithAdapter,
+} from '../services/providerDriftService.js';
 import { config } from '../config/env.js';
 import { query, withTransaction } from '../db/pool.js';
 import { gitService } from '../git/gitService.js';
@@ -246,6 +251,24 @@ export class OrchestratorEngine {
       usedProvider: active.providerId,
       discoveryPrompt: buildProviderDiscoveryPrompt(providerName),
       proposedProfile,
+    };
+  }
+
+  async repairProviderProfile(providerId: string) {
+    const active = await this.providerRegistry.findFirstAuthenticatedAdapter(providerId);
+    if (!active) {
+      throw new Error(
+        'No authenticated AI agent is available to auto-repair this profile. Edit the Command Profile manually or log in to a provider first.',
+      );
+    }
+    const repair = await repairProviderProfileWithAdapter({
+      providerId,
+      adapter: active.adapter,
+      workingDir: process.cwd(),
+    });
+    return {
+      usedProvider: active.providerId,
+      ...repair,
     };
   }
 
@@ -3163,6 +3186,22 @@ export class OrchestratorEngine {
     }
 
     const usage = extractUsageMetrics(providerId, result.rawStdout, params.model);
+
+    // Detect CLI flag/syntax drift on failed executions so the user is alerted to self-heal
+    if (result.status === 'failed') {
+      const driftReason = detectCliFlagDriftError(result.rawStderr, result.rawStdout);
+      if (driftReason) {
+        await markProviderDrift(providerId, driftReason);
+        await notificationService.notify({
+          projectId: params.projectId,
+          taskId: params.taskId,
+          eventType: 'provider_cli_drift',
+          severity: 'warning',
+          title: `⚠️ CLI Drift Detected for "${providerId}"`,
+          message: `${driftReason}. Open Global Settings → AI CLI Providers and click "Repair / Verify Profile".`,
+        });
+      }
+    }
 
     await query(
       `UPDATE agent_executions

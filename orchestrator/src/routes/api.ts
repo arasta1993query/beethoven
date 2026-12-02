@@ -50,6 +50,10 @@ import {
   importProviderProfileFromJson,
   updateProviderProfile,
 } from '../services/providerProfileService.js';
+import {
+  applyProposedProviderProfile,
+  dismissProviderDrift,
+} from '../services/providerDriftService.js';
 import { listTelegramAudit } from '../services/telegramAuditService.js';
 import { telegramBotService } from '../services/telegramBotService.js';
 import type { OrchestratorEngine } from '../workflows/orchestratorEngine.js';
@@ -1301,6 +1305,39 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
     }
     const result = await openProviderLogoutTerminal(providerId);
     res.json(result);
+  });
+
+  router.post('/system/providers/:id/repair', async (req, res) => {
+    const providerId = req.params.id;
+    if (!isValidProviderId(providerId)) {
+      res.status(400).json({ error: `Unknown provider: ${providerId}` });
+      return;
+    }
+    const result = await engine.repairProviderProfile(providerId);
+    const providers = await engine.checkAllProvidersHealth();
+    res.json({ ...result, providers });
+  });
+
+  router.post('/system/providers/:id/apply-repair', async (req, res) => {
+    const providerId = req.params.id;
+    if (!isValidProviderId(providerId)) {
+      res.status(400).json({ error: `Unknown provider: ${providerId}` });
+      return;
+    }
+    const profile = await applyProposedProviderProfile(providerId);
+    const providers = await engine.checkAllProvidersHealth();
+    res.json({ profile, providers });
+  });
+
+  router.post('/system/providers/:id/dismiss-drift', async (req, res) => {
+    const providerId = req.params.id;
+    if (!isValidProviderId(providerId)) {
+      res.status(400).json({ error: `Unknown provider: ${providerId}` });
+      return;
+    }
+    const profile = await dismissProviderDrift(providerId);
+    const providers = await engine.checkAllProvidersHealth();
+    res.json({ profile, providers });
   });
 
   router.post('/system/providers/custom', async (req, res) => {

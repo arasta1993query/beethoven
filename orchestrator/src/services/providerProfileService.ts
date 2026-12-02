@@ -30,6 +30,11 @@ export interface ProviderCommandProfileRow {
   is_authenticated: number;
   auth_method: string | null;
   profile_status: string;
+  drift_reason?: string | null;
+  proposed_profile_json?: Record<string, unknown> | null;
+  dry_run_passed?: number;
+  dry_run_output?: string | null;
+  last_verified_at?: string | null;
   last_checked_at: string | null;
   created_at: string;
   updated_at: string;
@@ -37,7 +42,18 @@ export interface ProviderCommandProfileRow {
 
 type BuiltinSeed = Omit<
   ProviderCommandProfileRow,
-  'detected_cli_version' | 'is_authenticated' | 'auth_method' | 'profile_status' | 'last_checked_at' | 'created_at' | 'updated_at'
+  | 'detected_cli_version'
+  | 'is_authenticated'
+  | 'auth_method'
+  | 'profile_status'
+  | 'drift_reason'
+  | 'proposed_profile_json'
+  | 'dry_run_passed'
+  | 'dry_run_output'
+  | 'last_verified_at'
+  | 'last_checked_at'
+  | 'created_at'
+  | 'updated_at'
 >;
 
 const BUILTIN_PROFILE_SEEDS: BuiltinSeed[] = [
@@ -222,6 +238,33 @@ export async function updateProviderRuntimeState(
   },
 ): Promise<void> {
   try {
+    const prevRes = await query<{ detected_cli_version: string | null }>(
+      `SELECT detected_cli_version FROM provider_command_profiles WHERE provider_id = $1`,
+      [providerId],
+    );
+    const prevVer = prevRes.rows[0]?.detected_cli_version?.trim() || null;
+    const nextVer = state.version?.trim() || null;
+    const isRealVer = (v: string | null) =>
+      Boolean(v && v !== 'installed' && v !== 'not installed' && v !== 'unknown');
+    const versionChanged = isRealVer(prevVer) && isRealVer(nextVer) && prevVer !== nextVer;
+
+    if (versionChanged) {
+      const reason = `CLI version changed (${prevVer} → ${nextVer}). Click Repair / Verify Profile to check flags.`;
+      await query(
+        `UPDATE provider_command_profiles
+         SET detected_cli_version = $1,
+             is_authenticated = $2,
+             auth_method = $3,
+             profile_status = 'drift_detected',
+             drift_reason = $4,
+             last_checked_at = NOW(),
+             updated_at = NOW()
+         WHERE provider_id = $5`,
+        [nextVer, state.isAuthenticated ? 1 : 0, state.authMethod, reason, providerId],
+      );
+      return;
+    }
+
     await query(
       `UPDATE provider_command_profiles
        SET detected_cli_version = COALESCE($1, detected_cli_version),
@@ -230,7 +273,7 @@ export async function updateProviderRuntimeState(
            last_checked_at = NOW(),
            updated_at = NOW()
        WHERE provider_id = $4`,
-      [state.version, state.isAuthenticated ? 1 : 0, state.authMethod, providerId],
+      [nextVer, state.isAuthenticated ? 1 : 0, state.authMethod, providerId],
     );
   } catch {
     // non-fatal

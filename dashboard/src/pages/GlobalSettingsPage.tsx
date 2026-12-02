@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   type AgentProviderId,
+  applyProviderRepair,
   deleteCustomProvider,
   discoverProviderProfile,
+  dismissProviderDrift,
   getProviderDiscoveryPrompt,
   getProvidersHealth,
   getSystemSettings,
@@ -11,6 +13,7 @@ import {
   openProviderLoginTerminal,
   openProviderLogoutTerminal,
   type ProviderHealthEntry,
+  repairProviderProfile,
   saveCustomProvider,
   updateSystemSettings,
 } from '../features/system/api/systemApi';
@@ -47,6 +50,7 @@ export function GlobalSettingsPage({
   const [installingId, setInstallingId] = useState<AgentProviderId | null>(null);
   const [installLogs, setInstallLogs] = useState<Record<string, { ok: boolean; output: string }>>({});
   const [openingLoginId, setOpeningLoginId] = useState<AgentProviderId | null>(null);
+  const [repairingId, setRepairingId] = useState<string | null>(null);
   const [expandedProfileId, setExpandedProfileId] = useState<string | null>(null);
   const [showCustomForm, setShowCustomForm] = useState(false);
   const [customMode, setCustomMode] = useState<'discover' | 'import' | 'manual'>('discover');
@@ -164,6 +168,52 @@ export function GlobalSettingsPage({
       setBannerError(err instanceof Error ? err.message : String(err));
     } finally {
       setOpeningLoginId(null);
+    }
+  }
+
+  async function handleRepairProvider(providerId: string) {
+    setRepairingId(providerId);
+    setBannerError('');
+    setBannerSuccess('');
+    try {
+      const res = await repairProviderProfile(providerId);
+      setProviders(res.providers || []);
+      setBannerSuccess(
+        `Self-healing repair completed using ${res.usedProvider} (Dry-Run: ${res.dryRunPassed ? 'PASSED' : 'WARNING'}). Review the proposed profile below and click Apply.`,
+      );
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRepairingId(null);
+    }
+  }
+
+  async function handleApplyRepair(providerId: string) {
+    setSaving(true);
+    setBannerError('');
+    setBannerSuccess('');
+    try {
+      const res = await applyProviderRepair(providerId);
+      setProviders(res.providers || []);
+      setBannerSuccess(`Applied repaired command profile for "${providerId}" and marked as verified.`);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleDismissDrift(providerId: string) {
+    setSaving(true);
+    setBannerError('');
+    try {
+      const res = await dismissProviderDrift(providerId);
+      setProviders(res.providers || []);
+      setBannerSuccess(`Marked "${providerId}" profile as verified.`);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -688,9 +738,19 @@ export function GlobalSettingsPage({
                           ? 'Auth Needed'
                           : 'Not Installed'}
                     </span>
+                    {p.profile?.profile_status === 'drift_detected' && (
+                      <span className="badge warn" style={{ marginLeft: 6 }}>
+                        ⚠️ CLI Drift Detected
+                      </span>
+                    )}
                     <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
                       {p.status.details || p.apiKeyHint}
                     </div>
+                    {p.profile?.drift_reason && (
+                      <div style={{ fontSize: 12, color: 'var(--yellow)', marginTop: 4 }}>
+                        ⚠️ {p.profile.drift_reason}
+                      </div>
+                    )}
                   </div>
                   <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
                     {!p.status.available && p.installCommand && (
@@ -731,6 +791,23 @@ export function GlobalSettingsPage({
                         {isOpeningLogin ? 'Opening...' : '🚪 Logout / Switch Account'}
                       </button>
                     )}
+                    {p.status.available && (
+                      <button
+                        type="button"
+                        className={p.profile?.profile_status === 'drift_detected' ? 'primary' : ''}
+                        disabled={repairingId !== null}
+                        style={{ padding: '3px 8px', fontSize: 11.5 }}
+                        onClick={() => void handleRepairProvider(p.id)}
+                      >
+                        {repairingId === p.id ? (
+                          <>
+                            <span className="spinner" /> Repairing &amp; Dry-Run...
+                          </>
+                        ) : (
+                          '🔧 Repair / Verify'
+                        )}
+                      </button>
+                    )}
                     <button
                       type="button"
                       style={{ padding: '3px 8px', fontSize: 11.5 }}
@@ -767,6 +844,63 @@ export function GlobalSettingsPage({
                     )}
                   </div>
                 </div>
+                {p.profile?.proposed_profile_json && (
+                  <div
+                    style={{
+                      marginTop: 10,
+                      padding: 12,
+                      borderRadius: 8,
+                      background: 'rgba(15, 23, 42, 0.85)',
+                      border: `1px solid ${p.profile.dry_run_passed ? 'rgba(52,211,153,0.45)' : 'rgba(251,191,36,0.45)'}`,
+                      display: 'grid',
+                      gap: 8,
+                    }}
+                  >
+                    <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                      <strong style={{ fontSize: 12.5 }}>
+                        🔧 Proposed Self-Healing Profile Repair
+                      </strong>
+                      <span className={p.profile.dry_run_passed ? 'badge ok' : 'badge warn'}>
+                        {p.profile.dry_run_passed ? '✅ Dry-Run Passed' : '⚠️ Dry-Run Warning'}
+                      </span>
+                    </div>
+                    {p.profile.dry_run_output && (
+                      <pre style={{ margin: 0, fontSize: 11.5, whiteSpace: 'pre-wrap' }}>
+                        {p.profile.dry_run_output}
+                      </pre>
+                    )}
+                    <pre
+                      style={{
+                        margin: 0,
+                        padding: 8,
+                        borderRadius: 6,
+                        maxHeight: 200,
+                        overflowY: 'auto',
+                        fontSize: 11,
+                        background: 'rgba(2, 6, 23, 0.7)',
+                      }}
+                    >
+                      {JSON.stringify(p.profile.proposed_profile_json, null, 2)}
+                    </pre>
+                    <div className="row" style={{ gap: 8 }}>
+                      <button
+                        type="button"
+                        className="success"
+                        disabled={saving}
+                        onClick={() => void handleApplyRepair(p.id)}
+                      >
+                        ✅ Apply Repaired Profile
+                      </button>
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => void handleDismissDrift(p.id)}
+                      >
+                        ✖ Dismiss
+                      </button>
+                    </div>
+                  </div>
+                )}
                 {expandedProfileId === p.id && (
                   <ProviderProfileEditor
                     provider={p}

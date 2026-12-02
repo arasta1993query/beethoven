@@ -203,11 +203,17 @@ export class AgentProviderRegistry {
     return [...builtIn, ...customEntries];
   }
 
-  async findFirstAuthenticatedAdapter(): Promise<{
+  async findFirstAuthenticatedAdapter(excludeProviderId?: string): Promise<{
     providerId: string;
     adapter: IAgentProviderAdapter;
   } | null> {
-    for (const id of VALID_PROVIDER_IDS) {
+    const ordered = excludeProviderId
+      ? [
+          ...VALID_PROVIDER_IDS.filter((id) => id !== excludeProviderId),
+          ...VALID_PROVIDER_IDS.filter((id) => id === excludeProviderId),
+        ]
+      : VALID_PROVIDER_IDS;
+    for (const id of ordered) {
       const adapter = this.adapters[id];
       const status = await adapter.checkAuthStatus();
       if (status.available && status.authenticated) {

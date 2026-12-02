@@ -22,6 +22,7 @@ const JSON_COLUMNS = new Set([
   'estimated_scope',
   'messages',
   'schema_json',
+  'proposed_profile_json',
 ]);
 
 const BOOLEAN_COLUMNS = new Set([

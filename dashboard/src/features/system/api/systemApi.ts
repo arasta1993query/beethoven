@@ -57,6 +57,11 @@ export interface ProviderCommandProfile {
   is_authenticated: number;
   auth_method: string | null;
   profile_status: string;
+  drift_reason?: string | null;
+  proposed_profile_json?: Record<string, unknown> | null;
+  dry_run_passed?: number;
+  dry_run_output?: string | null;
+  last_verified_at?: string | null;
   last_checked_at: string | null;
 }
 
@@ -228,6 +233,30 @@ export function updateProviderProfile(
       method: 'PATCH',
       body: JSON.stringify(patch),
     },
+  );
+}
+
+export function repairProviderProfile(providerId: string) {
+  return apiFetch<{
+    usedProvider: string;
+    proposedProfile: Record<string, unknown>;
+    dryRunPassed: boolean;
+    dryRunOutput: string;
+    providers: ProviderHealthEntry[];
+  }>(`/system/providers/${encodeURIComponent(providerId)}/repair`, { method: 'POST' });
+}
+
+export function applyProviderRepair(providerId: string) {
+  return apiFetch<{ profile: ProviderCommandProfile; providers: ProviderHealthEntry[] }>(
+    `/system/providers/${encodeURIComponent(providerId)}/apply-repair`,
+    { method: 'POST' },
+  );
+}
+
+export function dismissProviderDrift(providerId: string) {
+  return apiFetch<{ profile: ProviderCommandProfile; providers: ProviderHealthEntry[] }>(
+    `/system/providers/${encodeURIComponent(providerId)}/dismiss-drift`,
+    { method: 'POST' },
   );
 }
 
