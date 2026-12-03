@@ -2,6 +2,7 @@ export { AnalyticsPage } from './AnalyticsPage';
 export { ApprovalsPage } from './ApprovalsPage';
 export { ExecutionPage } from './ExecutionPage';
 export { GlobalSettingsPage } from './GlobalSettingsPage';
+export { HumanTaskChatPage } from './HumanTaskChatPage';
 export { LoginPage } from './LoginPage';
 export { LogsPage } from './LogsPage';
 export { NewProjectPage, type ModelOptions } from './NewProjectPage';

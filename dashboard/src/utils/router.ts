@@ -8,12 +8,14 @@ export type DashboardTab =
   | 'system-settings'
   | 'telegram'
   | 'approvals'
+  | 'approval-chat'
   | 'notifications'
   | 'new';
 
 export interface ParsedRoute {
   projectId: string | null;
   tab: DashboardTab;
+  approvalId?: string | null;
 }
 
 const VALID_TABS = new Set<DashboardTab>([
@@ -26,6 +28,7 @@ const VALID_TABS = new Set<DashboardTab>([
   'system-settings',
   'telegram',
   'approvals',
+  'approval-chat',
   'notifications',
   'new',
 ]);
@@ -40,6 +43,7 @@ export const TAB_TITLES: Record<DashboardTab, string> = {
   'system-settings': 'Global Settings',
   telegram: 'Telegram Bot',
   approvals: 'Human Approvals',
+  'approval-chat': 'Human Task AI Chat',
   notifications: 'Notifications',
   new: 'New Project',
 };
@@ -56,6 +60,17 @@ export function parseRoute(pathname: string): ParsedRoute {
 
   if (segments.length === 0) {
     return { projectId: null, tab: 'roadmap' };
+  }
+
+  // /approvals/:approvalId/chat
+  if (segments[0] === 'approvals' && segments[1] && segments[2] === 'chat') {
+    let approvalId = segments[1];
+    try {
+      approvalId = decodeURIComponent(segments[1]);
+    } catch {
+      // keep raw
+    }
+    return { projectId: null, tab: 'approval-chat', approvalId };
   }
 
   // /projects/new
@@ -84,7 +99,14 @@ export function parseRoute(pathname: string): ParsedRoute {
   return { projectId: null, tab: 'roadmap' };
 }
 
-export function buildRoutePath(projectId: string | null, tab: DashboardTab): string {
+export function buildRoutePath(
+  projectId: string | null,
+  tab: DashboardTab,
+  approvalId?: string | null,
+): string {
+  if (tab === 'approval-chat' && approvalId) {
+    return `/approvals/${encodeURIComponent(approvalId)}/chat`;
+  }
   if (tab === 'new') {
     return '/projects/new';
   }
@@ -107,8 +129,9 @@ export function syncBrowserUrl(
   projectId: string | null,
   tab: DashboardTab,
   mode: 'push' | 'replace' = 'push',
+  approvalId?: string | null,
 ): void {
-  const nextPath = buildRoutePath(projectId, tab);
+  const nextPath = buildRoutePath(projectId, tab, approvalId);
   if (window.location.pathname === nextPath) {
     return;
   }

@@ -39,10 +39,19 @@ export function clarifyApprovalDraft(approvalId: string, message: string) {
   });
 }
 
+export interface HumanGuideAttachment {
+  name: string;
+  filename: string;
+  mimeType: string;
+  size: number;
+  isImage: boolean;
+}
+
 export interface HumanGuideMessage {
   role: 'assistant' | 'user';
   content: string;
-  action?: 'start' | 'next_step' | 'question' | 'summarize';
+  action?: 'start' | 'next_step' | 'question' | 'summarize' | 'execute_step' | 'chat';
+  attachments?: HumanGuideAttachment[];
   createdAt: string;
 }
 
@@ -56,13 +65,42 @@ export interface HumanGuideSession {
   status: 'active' | 'completed';
 }
 
+export interface HumanGuideApprovalContext {
+  id: string;
+  project_id: string;
+  task_id: string | null;
+  title: string;
+  description: string;
+  status: string;
+  project_name: string;
+  task_key: string | null;
+  task_title: string | null;
+  checklist: string[];
+}
+
 export function getHumanGuide(approvalId: string) {
-  return apiFetch<{ session: HumanGuideSession | null }>(`/approvals/${approvalId}/guide`);
+  return apiFetch<{
+    session: HumanGuideSession | null;
+    approval: HumanGuideApprovalContext | null;
+  }>(`/approvals/${approvalId}/guide`);
 }
 
 export function startHumanGuide(approvalId: string) {
   return apiFetch<{ session: HumanGuideSession }>(`/approvals/${approvalId}/guide/start`, {
     method: 'POST',
+  });
+}
+
+export function sendHumanGuideChat(
+  approvalId: string,
+  payload: {
+    message?: string;
+    attachments?: Array<{ name: string; mimeType: string; dataBase64: string }>;
+  },
+) {
+  return apiFetch<{ session: HumanGuideSession }>(`/approvals/${approvalId}/guide/chat`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
   });
 }
 

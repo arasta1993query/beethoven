@@ -14,6 +14,7 @@ import {
   ApprovalsPage,
   ExecutionPage,
   GlobalSettingsPage,
+  HumanTaskChatPage,
   LoginPage,
   LogsPage,
   NewProjectPage,
@@ -127,15 +128,17 @@ export function App() {
             onDismissSuccess={() => data.setBannerSuccess('')}
           />
 
-          <DashboardTabs
-            tab={router.tab}
-            hasProject={Boolean(data.projectDetail)}
-            milestonesCount={data.projectDetail?.milestones?.length ?? 0}
-            executionsCount={data.dbLogs.executions.length}
-            pendingApprovalsCount={pendingApprovalsCount}
-            unreadNotifsCount={unreadNotifsCount}
-            onSelectTab={(nextTab) => router.navigateTab(nextTab)}
-          />
+          {router.tab !== 'approval-chat' && (
+            <DashboardTabs
+              tab={router.tab}
+              hasProject={Boolean(data.projectDetail)}
+              milestonesCount={data.projectDetail?.milestones?.length ?? 0}
+              executionsCount={data.dbLogs.executions.length}
+              pendingApprovalsCount={pendingApprovalsCount}
+              unreadNotifsCount={unreadNotifsCount}
+              onSelectTab={(nextTab) => router.navigateTab(nextTab)}
+            />
+          )}
 
           {router.tab === 'new' && (
             <NewProjectPage
@@ -237,6 +240,17 @@ export function App() {
               approvals={data.approvals}
               busy={data.busy}
               runAction={data.runAction}
+              onOpenChat={router.openApprovalChat}
+            />
+          )}
+
+          {router.tab === 'approval-chat' && router.approvalChatId && (
+            <HumanTaskChatPage
+              approvalId={router.approvalChatId}
+              onBack={() => router.navigateTab('approvals')}
+              onCompleted={async () => {
+                await data.runAction(async () => {});
+              }}
             />
           )}
 

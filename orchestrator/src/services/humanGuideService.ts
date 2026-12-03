@@ -1,13 +1,25 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { config } from '../config/env.js';
 import { query } from '../db/pool.js';
 import { ClaudeCliAdapter } from '../adapters/claudeAdapter.js';
 import { buildLanguageDirective } from './prompts.js';
 import { getSystemSettings } from './systemSettingsService.js';
 
+export interface GuideAttachment {
+  name: string;
+  filename: string;
+  mimeType: string;
+  size: number;
+  isImage: boolean;
+}
+
 export interface GuideMessage {
   role: 'assistant' | 'user';
   content: string;
-  action?: 'start' | 'next_step' | 'question' | 'summarize' | 'execute_step';
+  action?: 'start' | 'next_step' | 'question' | 'summarize' | 'execute_step' | 'chat';
+  attachments?: GuideAttachment[];
   createdAt: string;
 }
 
@@ -24,7 +36,65 @@ export interface HumanGuideSessionRow {
   updated_at: string;
 }
 
+export interface IncomingAttachmentInput {
+  name: string;
+  mimeType: string;
+  dataBase64: string;
+}
+
 const claudeAdapter = new ClaudeCliAdapter();
+const WRITE_ALLOWED_TOOLS = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash'];
+const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024; // 15 MB per file
+
+function getUploadsDir(approvalId: string): string {
+  const safeApproval = approvalId.replace(/[^a-zA-Z0-9_-]/g, '');
+  const baseDir = path.resolve(path.dirname(config.sqlitePath), 'guide-uploads', safeApproval);
+  if (!fs.existsSync(baseDir)) {
+    fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+  }
+  return baseDir;
+}
+
+export function resolveGuideAttachmentPath(approvalId: string, filename: string): string | null {
+  const safeName = path.basename(filename);
+  if (!safeName || safeName !== filename || safeName.includes('..')) return null;
+  const full = path.join(getUploadsDir(approvalId), safeName);
+  return fs.existsSync(full) ? full : null;
+}
+
+function saveIncomingAttachments(
+  approvalId: string,
+  incoming?: IncomingAttachmentInput[],
+): Array<GuideAttachment & { diskPath: string }> {
+  if (!Array.isArray(incoming) || incoming.length === 0) return [];
+  const dir = getUploadsDir(approvalId);
+  const saved: Array<GuideAttachment & { diskPath: string }> = [];
+
+  for (const item of incoming.slice(0, 6)) {
+    if (!item || typeof item.dataBase64 !== 'string' || !item.dataBase64.trim()) continue;
+    const rawB64 = item.dataBase64.includes(',')
+      ? item.dataBase64.slice(item.dataBase64.indexOf(',') + 1)
+      : item.dataBase64;
+    const buf = Buffer.from(rawB64, 'base64');
+    if (buf.length === 0 || buf.length > MAX_ATTACHMENT_BYTES) {
+      throw new Error(`Attachment "${item.name}" exceeds 15 MB limit or is empty.`);
+    }
+    const origName = path.basename(item.name || 'file').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
+    const filename = `${crypto.randomUUID().slice(0, 8)}-${origName || 'upload'}`;
+    const diskPath = path.join(dir, filename);
+    fs.writeFileSync(diskPath, buf, { mode: 0o600 });
+    const mimeType = String(item.mimeType || 'application/octet-stream');
+    saved.push({
+      name: item.name || origName,
+      filename,
+      mimeType,
+      size: buf.length,
+      isImage: mimeType.startsWith('image/'),
+      diskPath,
+    });
+  }
+  return saved;
+}
 
 export async function getHumanGuideSession(
   approvalId: string,
@@ -36,20 +106,16 @@ export async function getHumanGuideSession(
   return res.rows[0] ?? null;
 }
 
-export async function startHumanGuideSession(
-  approvalId: string,
-): Promise<HumanGuideSessionRow> {
-  const existing = await getHumanGuideSession(approvalId);
-  if (existing && existing.messages.length > 0) {
-    return existing;
-  }
-
+export async function getApprovalContextForGuide(approvalId: string) {
   const aprRes = await query<{
     id: string;
     project_id: string;
     task_id: string | null;
     title: string;
     description: string;
+    status: string;
+    gate_type: string;
+    human_response: string | null;
     payload: Record<string, unknown> | null;
     repo_path: string;
     project_name: string;
@@ -58,7 +124,8 @@ export async function startHumanGuideSession(
     task_title: string | null;
     human_checklist: string[] | null;
   }>(
-    `SELECT a.id, a.project_id, a.task_id, a.title, a.description, a.payload,
+    `SELECT a.id, a.project_id, a.task_id, a.title, a.description, a.status, a.gate_type,
+            a.human_response, a.payload,
             p.repo_path, p.name AS project_name, p.claude_docs_model,
             t.task_key, t.title AS task_title, t.human_checklist
      FROM human_approvals a
@@ -68,38 +135,57 @@ export async function startHumanGuideSession(
     [approvalId],
   );
   const ctx = aprRes.rows[0];
-  if (!ctx) throw new Error('Approval not found');
-
-  const sysSettings = await getSystemSettings();
-  const langRule = buildLanguageDirective(sysSettings.responseLanguage);
-
+  if (!ctx) return null;
   const checklist =
     Array.isArray(ctx.human_checklist) && ctx.human_checklist.length > 0
       ? ctx.human_checklist
       : Array.isArray(ctx.payload?.checklist)
         ? (ctx.payload.checklist as string[])
         : [];
+  return { ...ctx, checklist };
+}
 
-  const sessionId = crypto.randomUUID();
-  const prompt = [
-    `You are a focused, practical Step-by-Step AI Guide helping a human complete a single Human Action Task for project "${ctx.project_name}".`,
+function buildInitialTaskContextBlock(ctx: NonNullable<Awaited<ReturnType<typeof getApprovalContextForGuide>>>, langRule: string): string {
+  return [
+    `You are an interactive AI Assistant (like Claude Desktop) helping the user complete a Human Action Task for project "${ctx.project_name}".`,
     langRule,
     '',
     `TASK: ${ctx.task_key ? `[${ctx.task_key}] ` : ''}${ctx.task_title || ctx.title}`,
     `DESCRIPTION:\n${ctx.description}`,
-    ...(checklist.length > 0
-      ? ['', 'CHECKLIST:', ...checklist.map((c, i) => `${i + 1}. ${c}`)]
+    ...(ctx.checklist.length > 0
+      ? ['', 'CHECKLIST:', ...ctx.checklist.map((c, i) => `${i + 1}. ${c}`)]
       : []),
     '',
-    'RULES FOR THIS INTERACTIVE GUIDE:',
-    '- You have read-only access to the repository if you need to check exact config files, scripts, or docs.',
-    '- Guide the user STRICTLY ONE STEP AT A TIME. Do NOT dump the entire procedure at once.',
-    '- Right now, give a brief 1-sentence overview of how many steps this will take, and then present ONLY **Step 1** with concrete, actionable instructions (exact commands, clicks, or values).',
-    '- Never ask the user to paste raw private keys or sensitive passwords into chat — if a secret is needed, tell them to store it in Beethoven Project Settings (Vault).',
-    '- End by inviting the user to either click "Done / Next Step" (with any output) or ask a question about Step 1.',
+    'ASSISTANT RULES:',
+    '- You have FULL read/write/shell access to the project repository (Read, Edit, Write, Bash). Whenever the user asks you to edit docs, update configs, run checks, or commit changes, DO IT directly — never say you are read-only.',
+    '- When the user attaches images/screenshots or files, inspect them directly using your Read tool on the provided file paths.',
+    '- Be concise, practical, and conversational. Help the user work through the checklist smoothly at their own pace.',
+    '- Never commit raw secrets, passwords, or private keys to git.',
   ]
     .filter(Boolean)
     .join('\n');
+}
+
+export async function startHumanGuideSession(
+  approvalId: string,
+): Promise<HumanGuideSessionRow> {
+  const existing = await getHumanGuideSession(approvalId);
+  if (existing && existing.messages.length > 0) {
+    return existing;
+  }
+
+  const ctx = await getApprovalContextForGuide(approvalId);
+  if (!ctx) throw new Error('Approval not found');
+
+  const sysSettings = await getSystemSettings();
+  const langRule = buildLanguageDirective(sysSettings.responseLanguage);
+
+  const sessionId = crypto.randomUUID();
+  const prompt = [
+    buildInitialTaskContextBlock(ctx, langRule),
+    '',
+    'Greet the user briefly, summarize what we need to accomplish, and suggest the first concrete step so we can start right away.',
+  ].join('\n');
 
   const result = await claudeAdapter.run({
     workingDir: ctx.repo_path,
@@ -107,12 +193,13 @@ export async function startHumanGuideSession(
     sessionId,
     model: ctx.claude_docs_model || 'sonnet',
     effort: 'low',
-    readOnly: true,
-    timeoutMs: 180_000,
+    readOnly: false,
+    allowedTools: WRITE_ALLOWED_TOOLS,
+    timeoutMs: 240_000,
   });
 
   if (result.status !== 'succeeded') {
-    throw new Error(result.errorMessage || `AI Guide failed (${result.status})`);
+    throw new Error(result.errorMessage || `AI Assistant failed (${result.status})`);
   }
 
   const messages: GuideMessage[] = [
@@ -145,6 +232,117 @@ export async function startHumanGuideSession(
   return saved.rows[0];
 }
 
+export async function sendHumanGuideChatMessage(
+  approvalId: string,
+  params: {
+    message?: string;
+    attachments?: IncomingAttachmentInput[];
+  },
+): Promise<HumanGuideSessionRow> {
+  const ctx = await getApprovalContextForGuide(approvalId);
+  if (!ctx) throw new Error('Approval not found');
+
+  const userText = (params.message || '').trim();
+  const savedAttachments = saveIncomingAttachments(approvalId, params.attachments);
+  if (!userText && savedAttachments.length === 0) {
+    throw new Error('Message or attachment is required');
+  }
+
+  const existing = await getHumanGuideSession(approvalId);
+  const sysSettings = await getSystemSettings();
+  const langRule = buildLanguageDirective(sysSettings.responseLanguage);
+
+  const attachmentPromptLines =
+    savedAttachments.length > 0
+      ? [
+          '',
+          'ATTACHED FILES / IMAGES FROM USER (use your Read tool on these exact paths to view images/screenshots or read file contents):',
+          ...savedAttachments.map(
+            (a) => `- ${a.name} (${a.mimeType}): ${a.diskPath}`,
+          ),
+        ]
+      : [];
+
+  const isFirstTurn = !existing || !existing.claude_session_id;
+  const newSessionId = isFirstTurn ? crypto.randomUUID() : undefined;
+
+  const prompt = isFirstTurn
+    ? [
+        buildInitialTaskContextBlock(ctx, langRule),
+        '',
+        'USER MESSAGE:',
+        userText || '(See attached files/images)',
+        ...attachmentPromptLines,
+      ].join('\n')
+    : [
+        langRule,
+        userText || '(See attached files/images)',
+        ...attachmentPromptLines,
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+  const result = await claudeAdapter.run({
+    workingDir: ctx.repo_path,
+    prompt,
+    sessionId: newSessionId,
+    resumeSessionId: isFirstTurn ? undefined : existing!.claude_session_id || undefined,
+    model: ctx.claude_docs_model || 'sonnet',
+    effort: 'medium',
+    readOnly: false,
+    allowedTools: WRITE_ALLOWED_TOOLS,
+    timeoutMs: 300_000,
+  });
+
+  if (result.status !== 'succeeded') {
+    throw new Error(result.errorMessage || `AI Assistant failed (${result.status})`);
+  }
+
+  const replyText = result.textOutput.trim();
+  const publicAttachments: GuideAttachment[] = savedAttachments.map(
+    ({ diskPath: _omit, ...pub }) => pub,
+  );
+
+  const prevMessages = Array.isArray(existing?.messages) ? existing!.messages : [];
+  const nextMessages: GuideMessage[] = [
+    ...prevMessages,
+    {
+      role: 'user',
+      content: userText,
+      action: 'chat',
+      attachments: publicAttachments.length > 0 ? publicAttachments : undefined,
+      createdAt: new Date().toISOString(),
+    },
+    {
+      role: 'assistant',
+      content: replyText,
+      action: 'chat',
+      createdAt: new Date().toISOString(),
+    },
+  ];
+
+  const resolvedSessionId = result.sessionId || existing?.claude_session_id || newSessionId || null;
+
+  const saved = await query<HumanGuideSessionRow>(
+    `INSERT INTO human_guide_sessions (approval_id, project_id, task_id, claude_session_id, messages, status)
+     VALUES ($1, $2, $3, $4, $5::jsonb, 'active')
+     ON CONFLICT (approval_id) DO UPDATE SET
+       claude_session_id = COALESCE(excluded.claude_session_id, human_guide_sessions.claude_session_id),
+       messages = excluded.messages,
+       updated_at = NOW()
+     RETURNING *`,
+    [
+      approvalId,
+      ctx.project_id,
+      ctx.task_id,
+      resolvedSessionId,
+      JSON.stringify(nextMessages),
+    ],
+  );
+
+  return saved.rows[0];
+}
+
 export async function replyHumanGuideSession(
   approvalId: string,
   params: {
@@ -152,178 +350,35 @@ export async function replyHumanGuideSession(
     message?: string;
   },
 ): Promise<HumanGuideSessionRow> {
-  const session = await getHumanGuideSession(approvalId);
-  if (!session) {
-    throw new Error('AI Guide session has not been started yet');
+  if (params.action === 'summarize') {
+    const session = await sendHumanGuideChatMessage(approvalId, {
+      message:
+        'Produce a concise 3-8 line Completion Output summarizing everything completed and any non-secret outputs/confirmations (domains, IPs, URLs, decisions, verified statuses) that downstream AI agents need to know. Never include raw passwords or private keys. Output ONLY the clean summary text.',
+    });
+    const lastAssistant = [...session.messages].reverse().find((m) => m.role === 'assistant');
+    if (lastAssistant) {
+      await query(
+        `UPDATE human_guide_sessions SET final_summary = $1, updated_at = NOW() WHERE approval_id = $2`,
+        [lastAssistant.content, approvalId],
+      );
+      return { ...session, final_summary: lastAssistant.content };
+    }
+    return session;
   }
-
-  const projRes = await query<{ repo_path: string; claude_docs_model: string | null }>(
-    `SELECT repo_path, claude_docs_model FROM projects WHERE id = $1`,
-    [session.project_id],
-  );
-  const project = projRes.rows[0];
-  if (!project) throw new Error('Project not found');
-
-  const sysSettings = await getSystemSettings();
-  const langRule = buildLanguageDirective(sysSettings.responseLanguage);
-  const userText = (params.message || '').trim();
-
-  let prompt = '';
-  let userDisplay = userText;
-
-  if (params.action === 'next_step') {
-    userDisplay = userText
-      ? `✅ مرحله انجام شد — ${userText}`
-      : '✅ این مرحله انجام شد، بریم مرحله بعدی';
-    prompt = [
-      langRule,
-      userText
-        ? `The user confirmed the current step is DONE and reported: "${userText}".`
-        : 'The user confirmed the current step is DONE.',
-      'Briefly acknowledge and present ONLY the NEXT single step clearly and concisely.',
-      'If ALL steps of this Human Action Task are now finished, clearly state that all steps are complete and provide a concise Completion Summary the user can save to unblock downstream tasks.',
-    ]
-      .filter(Boolean)
-      .join('\n');
-  } else if (params.action === 'summarize') {
-    userDisplay = '📋 خلاصه‌سازی خروجی برای ثبت در تسک';
-    prompt = [
-      langRule,
-      'Produce a concise 3-8 line Completion Output summarizing everything completed and any non-secret outputs/confirmations (domains, IPs, URLs, decisions, verified statuses) that downstream AI agents need to know.',
-      'Never include raw passwords or private keys. Output ONLY the clean summary text.',
-    ]
-      .filter(Boolean)
-      .join('\n');
-  } else {
-    if (!userText) throw new Error('Question text is required');
-    prompt = [
-      langRule,
-      `The user has a question or needs more detail about the CURRENT step:\n"${userText}"`,
-      'Answer clearly and concisely, staying on the current step until the user confirms it is done.',
-    ]
-      .filter(Boolean)
-      .join('\n');
-  }
-
-  const result = await claudeAdapter.run({
-    workingDir: project.repo_path,
-    prompt,
-    resumeSessionId: session.claude_session_id || undefined,
-    model: project.claude_docs_model || 'sonnet',
-    effort: 'low',
-    readOnly: true,
-    timeoutMs: 180_000,
+  return sendHumanGuideChatMessage(approvalId, {
+    message: params.message || 'Done with this step — let us continue to the next step.',
   });
-
-  if (result.status !== 'succeeded') {
-    throw new Error(result.errorMessage || `AI Guide reply failed (${result.status})`);
-  }
-
-  const replyText = result.textOutput.trim();
-  const now = new Date().toISOString();
-  const nextMessages: GuideMessage[] = [
-    ...(Array.isArray(session.messages) ? session.messages : []),
-    {
-      role: 'user',
-      content: userDisplay,
-      action: params.action,
-      createdAt: now,
-    },
-    {
-      role: 'assistant',
-      content: replyText,
-      action: params.action,
-      createdAt: new Date().toISOString(),
-    },
-  ];
-
-  const finalSummary = params.action === 'summarize' ? replyText : session.final_summary;
-
-  const updated = await query<HumanGuideSessionRow>(
-    `UPDATE human_guide_sessions
-     SET claude_session_id = COALESCE($1, claude_session_id),
-         messages = $2::jsonb,
-         final_summary = $3,
-         updated_at = NOW()
-     WHERE approval_id = $4
-     RETURNING *`,
-    [
-      result.sessionId || session.claude_session_id,
-      JSON.stringify(nextMessages),
-      finalSummary,
-      approvalId,
-    ],
-  );
-
-  return updated.rows[0];
 }
 
 export async function executeCurrentGuideStep(
   approvalId: string,
   extraInstruction?: string,
 ): Promise<{ session: HumanGuideSessionRow; executionSummary: string }> {
-  const session = await getHumanGuideSession(approvalId);
-  if (!session || !Array.isArray(session.messages) || session.messages.length === 0) {
-    throw new Error('AI Guide session has not been started yet');
-  }
-
-  const lastAssistantMsg = [...session.messages]
-    .reverse()
-    .find((m) => m.role === 'assistant');
-  if (!lastAssistantMsg) {
-    throw new Error('No current AI Guide step found to execute');
-  }
-
-  const projRes = await query<{ repo_path: string; name: string; claude_docs_model: string | null }>(
-    `SELECT repo_path, name, claude_docs_model FROM projects WHERE id = $1`,
-    [session.project_id],
-  );
-  const project = projRes.rows[0];
-  if (!project) throw new Error('Project not found');
-
-  const sysSettings = await getSystemSettings();
-  const langRule = buildLanguageDirective(sysSettings.responseLanguage);
-
-  const execPrompt = [
-    `You are a focused one-shot executor with WRITE access to repository "${project.name}".`,
-    langRule,
-    '',
-    'The user explicitly approved executing ONLY the following step from the Step-by-Step Human Action Guide:',
-    '=== STEP TO EXECUTE ===',
-    lastAssistantMsg.content,
-    ...(extraInstruction?.trim()
-      ? ['', '=== ADDITIONAL USER INSTRUCTION ===', extraInstruction.trim()]
-      : []),
-    '',
-    'STRICT SAFETY RULES:',
-    '- Execute ONLY the exact file edits / git commands requested in the step above (e.g. updating docs/decisions.md and committing).',
-    '- Do NOT modify unrelated source code, do NOT run destructive git commands (no force push, no reset --hard), and do NOT touch files the step explicitly forbids.',
-    '- At the end, report concisely: which file(s) were changed, the commit hash (if committed), and any verification output.',
-  ]
-    .filter(Boolean)
-    .join('\n');
-
-  const execResult = await claudeAdapter.run({
-    workingDir: project.repo_path,
-    prompt: execPrompt,
-    model: project.claude_docs_model || 'sonnet',
-    effort: 'medium',
-    readOnly: false,
-    allowedTools: ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash'],
-    timeoutMs: 240_000,
+  const session = await sendHumanGuideChatMessage(approvalId, {
+    message:
+      extraInstruction?.trim() ||
+      'Please execute the latest step directly in the repository now and report what you changed.',
   });
-
-  if (execResult.status !== 'succeeded') {
-    throw new Error(execResult.errorMessage || `Step execution failed (${execResult.status})`);
-  }
-
-  const executionSummary = execResult.textOutput.trim();
-
-  // Feed the execution result right back into the read-only AI Guide session as a completed step!
-  const updatedSession = await replyHumanGuideSession(approvalId, {
-    action: 'next_step',
-    message: `⚡ [Executed automatically in a write-enabled session]\n${executionSummary}`,
-  });
-
-  return { session: updatedSession, executionSummary };
+  const lastAssistant = [...session.messages].reverse().find((m) => m.role === 'assistant');
+  return { session, executionSummary: lastAssistant?.content || '' };
 }

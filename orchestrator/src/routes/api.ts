@@ -19,8 +19,11 @@ import { detectVerificationCommands } from '../services/stackDetector.js';
 import { getSystemSettings, updateSystemSettings } from '../services/systemSettingsService.js';
 import {
   executeCurrentGuideStep,
+  getApprovalContextForGuide,
   getHumanGuideSession,
   replyHumanGuideSession,
+  resolveGuideAttachmentPath,
+  sendHumanGuideChatMessage,
   startHumanGuideSession,
 } from '../services/humanGuideService.js';
 import {
@@ -100,6 +103,11 @@ export function authMiddleware(req: Request, res: Response, next: NextFunction):
         next();
         return;
       }
+    }
+  } else if (req.method === 'GET' && typeof req.query.token === 'string') {
+    if (verifyAuthToken(req.query.token.trim())) {
+      next();
+      return;
     }
   }
   res.status(401).json({ error: 'Unauthorized' });
@@ -1462,15 +1470,36 @@ export function createApiRouter(engine: OrchestratorEngine): Router {
     res.json(detected);
   });
 
-  // --- Human Action Step-by-Step AI Guide ---
+  // --- Human Action Step-by-Step AI Guide / Full Chat ---
   router.get('/approvals/:id/guide', async (req, res) => {
-    const session = await getHumanGuideSession(req.params.id);
-    res.json({ session });
+    const [session, approval] = await Promise.all([
+      getHumanGuideSession(req.params.id),
+      getApprovalContextForGuide(req.params.id),
+    ]);
+    res.json({ session, approval });
   });
 
   router.post('/approvals/:id/guide/start', async (req, res) => {
     const session = await startHumanGuideSession(req.params.id);
     res.json({ session });
+  });
+
+  router.post('/approvals/:id/guide/chat', async (req, res) => {
+    const { message, attachments } = req.body || {};
+    const session = await sendHumanGuideChatMessage(req.params.id, {
+      message: typeof message === 'string' ? message : undefined,
+      attachments: Array.isArray(attachments) ? attachments : undefined,
+    });
+    res.json({ session });
+  });
+
+  router.get('/approvals/:id/guide/attachments/:filename', (req, res) => {
+    const filePath = resolveGuideAttachmentPath(req.params.id, req.params.filename);
+    if (!filePath) {
+      res.status(404).json({ error: 'Attachment not found' });
+      return;
+    }
+    res.sendFile(filePath);
   });
 
   router.post('/approvals/:id/guide/reply', async (req, res) => {

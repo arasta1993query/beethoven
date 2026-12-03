@@ -17,6 +17,7 @@ export function useDashboardRouter(options?: UseDashboardRouterOptions) {
   const initialRoute = useRef(parseRoute(window.location.pathname)).current;
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(initialRoute.projectId);
   const [tab, setTab] = useState<DashboardTab>(initialRoute.tab);
+  const [approvalChatId, setApprovalChatId] = useState<string | null>(initialRoute.approvalId ?? null);
   const selectedProjectIdRef = useRef<string | null>(selectedProjectId);
   const tabRef = useRef<DashboardTab>(tab);
 
@@ -46,18 +47,32 @@ export function useDashboardRouter(options?: UseDashboardRouterOptions) {
     (nextTab: DashboardTab, mode: 'push' | 'replace' = 'push') => {
       setTab(nextTab);
       tabRef.current = nextTab;
-      const isGlobal = nextTab === 'new' || nextTab === 'telegram' || nextTab === 'system-settings';
+      const isGlobal =
+        nextTab === 'new' ||
+        nextTab === 'telegram' ||
+        nextTab === 'system-settings' ||
+        nextTab === 'approval-chat';
       syncBrowserUrl(isGlobal ? null : selectedProjectIdRef.current, nextTab, mode);
     },
     [],
   );
+
+  const openApprovalChat = useCallback((approvalId: string) => {
+    setApprovalChatId(approvalId);
+    setTab('approval-chat');
+    tabRef.current = 'approval-chat';
+    syncBrowserUrl(null, 'approval-chat', 'push', approvalId);
+  }, []);
 
   const reconcileProjects = useCallback(
     (projects: Array<{ id: string }>) => {
       const currentProjectId = selectedProjectIdRef.current;
       const currentTab = tabRef.current;
       const isGlobal =
-        currentTab === 'new' || currentTab === 'telegram' || currentTab === 'system-settings';
+        currentTab === 'new' ||
+        currentTab === 'telegram' ||
+        currentTab === 'system-settings' ||
+        currentTab === 'approval-chat';
 
       if (projects.length > 0) {
         const hasValidSelection =
@@ -99,6 +114,7 @@ export function useDashboardRouter(options?: UseDashboardRouterOptions) {
       }
       setTab(next.tab);
       tabRef.current = next.tab;
+      setApprovalChatId(next.approvalId ?? null);
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -108,7 +124,11 @@ export function useDashboardRouter(options?: UseDashboardRouterOptions) {
     (projectName?: string) => {
       const tabLabel = TAB_TITLES[tab];
       document.title =
-        tab === 'new' || tab === 'telegram' || tab === 'system-settings' || !projectName
+        tab === 'new' ||
+        tab === 'telegram' ||
+        tab === 'system-settings' ||
+        tab === 'approval-chat' ||
+        !projectName
           ? `${tabLabel} — Beethoven`
           : `${projectName} · ${tabLabel} — Beethoven`;
     },
@@ -118,8 +138,10 @@ export function useDashboardRouter(options?: UseDashboardRouterOptions) {
   return {
     selectedProjectId,
     tab,
+    approvalChatId,
     navigate,
     navigateTab,
+    openApprovalChat,
     reconcileProjects,
     syncDocumentTitle,
   };

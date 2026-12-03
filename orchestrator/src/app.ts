@@ -17,7 +17,7 @@ export function createApp(engine: OrchestratorEngine) {
 
   app.use(helmet({ contentSecurityPolicy: false }));
   app.use(cors());
-  app.use(express.json({ limit: '5mb' }));
+  app.use(express.json({ limit: '25mb' }));
 
   app.use('/api', createApiRouter(engine));
 

@@ -5,7 +5,6 @@ import {
   reclaimApproval,
   resolveApproval,
 } from '../features/approvals/api/approvalsApi';
-import { HumanActionGuidePanel } from '../features/approvals/components/HumanActionGuidePanel';
 import {
   getProjectTelegramPermissions,
   type ProjectTelegramMember,
@@ -16,6 +15,7 @@ export interface ApprovalsPageProps {
   approvals: any[];
   busy: boolean;
   runAction: (fn: () => Promise<void>) => Promise<void>;
+  onOpenChat: (approvalId: string) => void;
 }
 
 function memberDisplay(m: ProjectTelegramMember): string {
@@ -24,7 +24,7 @@ function memberDisplay(m: ProjectTelegramMember): string {
   return `${base} (${m.project_role})`;
 }
 
-export function ApprovalsPage({ approvals, busy, runAction }: ApprovalsPageProps) {
+export function ApprovalsPage({ approvals, busy, runAction, onOpenChat }: ApprovalsPageProps) {
   const [membersByProject, setMembersByProject] = useState<Record<string, ProjectTelegramMember[]>>(
     {},
   );
@@ -77,7 +77,7 @@ export function ApprovalsPage({ approvals, busy, runAction }: ApprovalsPageProps
 
         return (
           <div key={a.id} className="card" style={{ background: 'var(--bg-elevated)' }}>
-            <div className="row" style={{ justifyContent: 'space-between' }}>
+            <div className="row" style={{ justifyContent: 'space-between', gap: 10 }}>
               <div>
                 <strong>{a.title}</strong>{' '}
                 <span className={statusBadgeClass(a.status)}>{a.status}</span>
@@ -96,6 +96,15 @@ export function ApprovalsPage({ approvals, busy, runAction }: ApprovalsPageProps
                   {a.gate_type}
                 </div>
               </div>
+              {isPending && (
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => onOpenChat(a.id)}
+                >
+                  💬 Open AI Chat
+                </button>
+              )}
             </div>
 
             <p dir="auto" style={{ whiteSpace: 'pre-wrap', marginTop: 10 }}>
@@ -122,13 +131,6 @@ export function ApprovalsPage({ approvals, busy, runAction }: ApprovalsPageProps
 
             {isPending && (
               <div style={{ marginTop: 12, display: 'grid', gap: 10 }}>
-                <HumanActionGuidePanel
-                  approvalId={a.id}
-                  onUseSummary={(summary) =>
-                    setReplyById((prev) => ({ ...prev, [a.id]: summary }))
-                  }
-                />
-
                 {a.assigned_to_chat_id && (
                   <div
                     className="card"
