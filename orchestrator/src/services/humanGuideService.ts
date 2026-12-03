@@ -146,40 +146,42 @@ export async function getApprovalContextForGuide(approvalId: string) {
   return { ...ctx, checklist };
 }
 
+async function buildDynamicSettingsStatusBlock(projectId: string): Promise<string> {
+  try {
+    const dyn = await getProjectDynamicSettings(projectId);
+    if (dyn.schema.length === 0) return '';
+    const lines: string[] = [
+      '',
+      '=== LIVE BEETHOVEN PROJECT SETTINGS & VAULT FIELDS (STATUS ONLY — RAW SECRETS ARE NEVER EXPOSED) ===',
+      'Current state of the user\'s Dynamic Project Settings form in Beethoven → Project Settings:',
+    ];
+    let currentGroup = '';
+    for (const f of dyn.schema) {
+      if (f.group !== currentGroup) {
+        currentGroup = f.group;
+        lines.push(`[${currentGroup}]`);
+      }
+      const v = dyn.values[f.key];
+      const statusStr = v?.configured
+        ? v.isSecret
+          ? '✅ Configured (Vault)'
+          : `✅ Configured (${v.value})`
+        : '⬜ Empty';
+      lines.push(
+        `- ${f.label} (key: \`${f.key}\`, type: ${f.type}${f.required ? ', required' : ''}) — ${statusStr}${f.description ? ` | ${f.description}` : ''}`,
+      );
+    }
+    return lines.join('\n');
+  } catch {
+    return '';
+  }
+}
+
 async function buildInitialTaskContextBlock(
   ctx: NonNullable<Awaited<ReturnType<typeof getApprovalContextForGuide>>>,
   langRule: string,
 ): Promise<string> {
-  let dynamicSettingsBlock = '';
-  try {
-    const dyn = await getProjectDynamicSettings(ctx.project_id);
-    if (dyn.schema.length > 0) {
-      const lines: string[] = [
-        '',
-        '=== BEETHOVEN PROJECT SETTINGS & VAULT FIELDS (STATUS ONLY — RAW SECRETS ARE NEVER EXPOSED) ===',
-        'The user has this exact Dynamic Project Settings form in Beethoven → Project Settings. You can guide them field-by-field without needing screenshots:',
-      ];
-      let currentGroup = '';
-      for (const f of dyn.schema) {
-        if (f.group !== currentGroup) {
-          currentGroup = f.group;
-          lines.push(`\n[${currentGroup}]`);
-        }
-        const v = dyn.values[f.key];
-        const statusStr = v?.configured
-          ? v.isSecret
-            ? '✅ Configured (stored in Vault)'
-            : `✅ Configured (${v.value})`
-          : '⬜ Empty / Not Configured';
-        lines.push(
-          `- ${f.label} (key: \`${f.key}\`, type: ${f.type}${f.required ? ', required' : ''}) — ${statusStr}${f.description ? ` | ${f.description}` : ''}`,
-        );
-      }
-      dynamicSettingsBlock = lines.join('\n');
-    }
-  } catch {
-    // non-fatal
-  }
+  const dynamicSettingsBlock = await buildDynamicSettingsStatusBlock(ctx.project_id);
 
   return [
     `You are an interactive AI Assistant (like Claude Desktop) helping the user complete a Human Action Task for project "${ctx.project_name}".`,
@@ -313,6 +315,8 @@ export async function sendHumanGuideChatMessage(
       ].join('\n')
     : [
         langRule,
+        await buildDynamicSettingsStatusBlock(ctx.project_id),
+        '',
         userText || '(See attached files/images)',
         ...attachmentPromptLines,
       ]
