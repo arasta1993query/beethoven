@@ -5,6 +5,7 @@ import { config } from '../config/env.js';
 import { query } from '../db/pool.js';
 import { ClaudeCliAdapter } from '../adapters/claudeAdapter.js';
 import { buildLanguageDirective } from './prompts.js';
+import { getProjectDynamicSettings } from './projectSettingsService.js';
 import { getSystemSettings } from './systemSettingsService.js';
 
 export interface GuideAttachment {
@@ -145,7 +146,41 @@ export async function getApprovalContextForGuide(approvalId: string) {
   return { ...ctx, checklist };
 }
 
-function buildInitialTaskContextBlock(ctx: NonNullable<Awaited<ReturnType<typeof getApprovalContextForGuide>>>, langRule: string): string {
+async function buildInitialTaskContextBlock(
+  ctx: NonNullable<Awaited<ReturnType<typeof getApprovalContextForGuide>>>,
+  langRule: string,
+): Promise<string> {
+  let dynamicSettingsBlock = '';
+  try {
+    const dyn = await getProjectDynamicSettings(ctx.project_id);
+    if (dyn.schema.length > 0) {
+      const lines: string[] = [
+        '',
+        '=== BEETHOVEN PROJECT SETTINGS & VAULT FIELDS (STATUS ONLY — RAW SECRETS ARE NEVER EXPOSED) ===',
+        'The user has this exact Dynamic Project Settings form in Beethoven → Project Settings. You can guide them field-by-field without needing screenshots:',
+      ];
+      let currentGroup = '';
+      for (const f of dyn.schema) {
+        if (f.group !== currentGroup) {
+          currentGroup = f.group;
+          lines.push(`\n[${currentGroup}]`);
+        }
+        const v = dyn.values[f.key];
+        const statusStr = v?.configured
+          ? v.isSecret
+            ? '✅ Configured (stored in Vault)'
+            : `✅ Configured (${v.value})`
+          : '⬜ Empty / Not Configured';
+        lines.push(
+          `- ${f.label} (key: \`${f.key}\`, type: ${f.type}${f.required ? ', required' : ''}) — ${statusStr}${f.description ? ` | ${f.description}` : ''}`,
+        );
+      }
+      dynamicSettingsBlock = lines.join('\n');
+    }
+  } catch {
+    // non-fatal
+  }
+
   return [
     `You are an interactive AI Assistant (like Claude Desktop) helping the user complete a Human Action Task for project "${ctx.project_name}".`,
     langRule,
@@ -155,10 +190,12 @@ function buildInitialTaskContextBlock(ctx: NonNullable<Awaited<ReturnType<typeof
     ...(ctx.checklist.length > 0
       ? ['', 'CHECKLIST:', ...ctx.checklist.map((c, i) => `${i + 1}. ${c}`)]
       : []),
+    dynamicSettingsBlock,
     '',
     'ASSISTANT RULES:',
     '- You have FULL read/write/shell access to the project repository (Read, Edit, Write, Bash). Whenever the user asks you to edit docs, update configs, run checks, or commit changes, DO IT directly — never say you are read-only.',
     '- When the user attaches images/screenshots or files, inspect them directly using your Read tool on the provided file paths.',
+    '- When guiding the user to fill Project Settings / Vault fields, refer directly to the exact group & field names listed above (and remind them to use the "Generate SSH Keypair" button for ssh_key fields rather than pasting private keys into chat).',
     '- Be concise, practical, and conversational. Help the user work through the checklist smoothly at their own pace.',
     '- Never commit raw secrets, passwords, or private keys to git.',
   ]
@@ -182,7 +219,7 @@ export async function startHumanGuideSession(
 
   const sessionId = crypto.randomUUID();
   const prompt = [
-    buildInitialTaskContextBlock(ctx, langRule),
+    await buildInitialTaskContextBlock(ctx, langRule),
     '',
     'Greet the user briefly, summarize what we need to accomplish, and suggest the first concrete step so we can start right away.',
   ].join('\n');
@@ -268,7 +305,7 @@ export async function sendHumanGuideChatMessage(
 
   const prompt = isFirstTurn
     ? [
-        buildInitialTaskContextBlock(ctx, langRule),
+        await buildInitialTaskContextBlock(ctx, langRule),
         '',
         'USER MESSAGE:',
         userText || '(See attached files/images)',
